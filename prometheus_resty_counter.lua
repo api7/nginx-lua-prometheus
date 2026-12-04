@@ -118,13 +118,18 @@ local function sync(_, self)
   for sid, exptime in pairs(leases) do
     local sb = cache_sid_bytes(st, sid, nil)
     local alive = false
-    if dict:get(kp .. "S" .. sb) ~= nil and dict:get(kp .. "L" .. sb) ~= nil then
-      local eok, eerr = dict:expire(kp .. "L" .. sb, exptime)
-      if eok then
+    local sval = dict:get(kp .. "S" .. sb)
+    if sval ~= nil then
+      if string_byte(sval, 8) ~= 1 then
         alive = true
-      elseif eerr ~= "not found" then
-        ngx.log(ngx.ERR, "error renewing lease in shdict: ", eerr)
-        ok = false
+      elseif dict:get(kp .. "L" .. sb) ~= nil then
+        local eok, eerr = dict:expire(kp .. "L" .. sb, exptime)
+        if eok then
+          alive = true
+        elseif eerr ~= "not found" then
+          ngx.log(ngx.ERR, "error renewing lease in shdict: ", eerr)
+          ok = false
+        end
       end
     end
     alive_sids[sid] = alive

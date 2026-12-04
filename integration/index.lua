@@ -262,4 +262,41 @@ assert(tt_out:find('ttl_trans_c{k="gone"} 3\n', 1, true),
        "expired->permanent transition stayed blackholed: " .. tt_out)
 assert(ttl_trans_p1 ~= nil)
 
+-- Unsynced expiring worker buffer must survive in-place permanent upgrade,
+-- and permanent -> expiring transition must not blackhole cached writers after TTL.
+local tt_unsynced = p:counter("ttl_unsynced_c", "TTL unsynced", {"k"}, 0.2)
+tt_unsynced:inc(10, {"u"}) -- intentionally NOT synced before permanent upgrade
+local tt_unsynced_perm = peer:counter("ttl_unsynced_c", "TTL unsynced", {"k"})
+tt_unsynced_perm:inc(5, {"u"})
+peer._counter:sync()
+p._counter:sync()
+assert(table.concat(peer:metric_data()):find('ttl_unsynced_c{k="u"} 15\n', 1, true),
+       "unsynced expiring buffer was dropped after permanent upgrade")
+
+local tt_p2e_perm = p:counter("ttl_p2e_c", "TTL perm to exp", {"k"})
+local tt_p2e_exp = peer:counter("ttl_p2e_c", "TTL perm to exp", {"k"}, 0.1)
+tt_p2e_perm:inc(10, {"s"})
+p._counter:sync()
+tt_p2e_exp:inc(1, {"s"})
+peer._counter:sync()
+ngx.sleep(0.15)
+tt_p2e_perm:inc(9, {"s"})
+p._counter:sync()
+assert(table.concat(p:metric_data()):find('ttl_p2e_c{k="s"} 9\n', 1, true),
+       "cached permanent writer was blackholed after attached lease expired")
+
+-- watermark_free_ratio = 0 must still reclaim expired v2 series on shdict OOM
+-- (both for brand-new series and for reviving a previously-seen series).
+if ngx.shared.wm_reclaim_metrics then
+  local wm0 = KeyIndex.new(ngx.shared.wm_reclaim_metrics, "_wm0_", 3600, true, 0)
+  for i = 1, 5000 do
+    wm0:add("wm0_ephem_" .. i, "eviction", 0.05)
+  end
+  ngx.sleep(0.25)
+  assert(wm0:add("wm0_ephem_1", "eviction", 60) == nil,
+         "watermark_free_ratio=0 failed to reclaim on reviving seen series")
+  assert(wm0:add("wm0_after_exp", "eviction", 60) == nil,
+         "watermark_free_ratio=0 failed to reclaim expired series on OOM")
+end
+
 ngx.say("ok")

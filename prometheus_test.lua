@@ -1730,6 +1730,56 @@ function TestPrometheus.testExptimeTransitionsRevivalOOMAndInitOptionValidation(
   luaunit.assertEquals(parse_samples(p_ov)['rev_oom_c{k="__overflow__"}'], 9)
   luaunit.assertTrue(cb_hits >= 1)
 
+  -- 5. Unsynced expiring buffer survives permanent upgrade; perm->exp does not blackhole
+  local rc_lib = require("prometheus_resty_counter")
+  local w_old = require("prometheus").init("ttl_tx_metrics")
+  local w_old_st = {
+    dict = d,
+    kp = "\255",
+    safe_write = true,
+    ctl_prefix = "__ngx_prom__",
+    increments = {},
+    slot_increments = {},
+    leases = {},
+    sid_bytes_cache = {},
+    sid_cache_count = 0,
+  }
+  w_old._counter = setmetatable({
+    dict = d,
+    state = w_old_st,
+    increments = w_old_st.increments,
+    slot_increments = w_old_st.slot_increments,
+    leases = w_old_st.leases,
+    sid_bytes_cache = w_old_st.sid_bytes_cache,
+    error_metric_name = w_old.error_metric_name,
+  }, {__index = rc_lib})
+  local c_old = w_old:counter("unsynced_tx_c", "Unsynced tx", {"k"}, "2")
+  c_old:inc(10, {"u"}) -- buffered in w_old before upgrade
+  local w_new = require("prometheus").init("ttl_tx_metrics")
+  local c_new = w_new:counter("unsynced_tx_c", "Unsynced tx", {"k"})
+  c_new:inc(5, {"u"})
+  w_new._counter:sync()
+  w_old._counter:sync()
+  luaunit.assertEquals(parse_samples(w_new)['unsynced_tx_c{k="u"}'], 15)
+
+  -- Cached permanent writer recovers immediately when peer attaches lease & it expires
+  local c_p2e_perm = w_new:counter("p2e_tx_c", "P2E", {"k"})
+  local c_p2e_exp = w_old:counter("p2e_tx_c", "P2E", {"k"}, 1)
+  c_p2e_perm:inc(10, {"s"})
+  w_new._counter:sync()
+  c_p2e_exp:inc(1, {"s"})
+  w_old._counter:sync()
+  t = 3017 -- within 2s check_at window of w_new if bump_del_ver were missing!
+  c_p2e_perm:inc(9, {"s"})
+  w_new._counter:sync()
+  luaunit.assertEquals(parse_samples(w_new)['p2e_tx_c{k="s"}'], 9)
+
+  -- 6. Invalid metric_name / label_names / exptime log safely without throwing
+  w_new:counter(nil)
+  w_new:counter("bad_ln_c", "Bad", "not_table")
+  w_new:counter("bad_exp_c", "Bad", nil, 0 / 0)
+  luaunit.assertTrue(parse_samples(w_new)["nginx_metric_errors_total"] >= 3)
+
   ngx.now = orig_now
   ngx.shared.ttl_tx_metrics = nil
 end

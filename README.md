@@ -122,7 +122,10 @@ section of nginx configuration.
     dictionary watermark or `max_series_per_metric`. `"drop_new"` (default)
     drops only the new series and increments the error metric; `"overflow"`
     aggregates excess series into a pre-allocated `__overflow__` label tuple.
-  * `max_series_per_metric` (number): optional per-metric active series cap.
+  * `max_series_per_metric` (number): optional per-metric active series cap
+    (when `on_full = "overflow"`, this total includes the reserved
+    `__overflow__` series, so set `>= 2` to retain normal series alongside
+    `__overflow__`).
   * `on_full_callback` (function): optional callback invoked with the error
     message when a shared-dictionary capacity limit is reached.
   * `remove_expired_keys_interval` (number): cleanup interval in seconds.

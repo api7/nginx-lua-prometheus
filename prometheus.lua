@@ -206,18 +206,25 @@ local function full_metric_name(name, label_names, label_values)
 end
 
 local function check_metric_and_label_names(metric_name, label_names)
+  if type(metric_name) ~= "string" then
+    return "Metric name must be a string"
+  end
   if not metric_name:match("^[a-zA-Z_:][a-zA-Z0-9_:]*$") then
     return "Metric name '" .. metric_name .. "' is invalid"
   end
   if metric_name:find(KEY_INDEX_PREFIX) == 1 then
     return "Prefix '" .. KEY_INDEX_PREFIX .. "' is reserved for internal purposes"
   end
+  if label_names ~= nil and type(label_names) ~= "table" then
+    return "Metric '" .. metric_name .. "' label_names must be a table"
+  end
   for _, label_name in ipairs(label_names or {}) do
     if label_name == "le" then
       return "Invalid label name 'le' in " .. metric_name
     end
-    if not label_name:match("^[a-zA-Z_][a-zA-Z0-9_]*$") then
-      return "Metric '" .. metric_name .. "' label name '" .. label_name ..
+    if type(label_name) ~= "string"
+        or not label_name:match("^[a-zA-Z_][a-zA-Z0-9_]*$") then
+      return "Metric '" .. metric_name .. "' label name '" .. tostring(label_name) ..
              "' is invalid"
     end
   end
@@ -253,6 +260,9 @@ local function construct_le_suffixes(buckets)
       if not num or (bucket ~= 0 and num == 0) or (prev_num and num <= prev_num) then
         distinct = false
         break
+      end
+      if num == math_floor(num) and math_abs(num) < 9007199254740992 then
+        num = math_floor(num)
       end
       prev_num = num
       suffixes[i] = 'le="' .. tostring(num) .. '"}'
@@ -835,6 +845,14 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
     self:log_error(err)
     return
   end
+  if exptime ~= nil then
+    local exp_num = to_finite_number(exptime)
+    if not exp_num or exp_num < 0 then
+      self:log_error("Invalid exptime in " .. name)
+      return
+    end
+    exptime = exp_num
+  end
 
   local gsub_a = ngx_re_gsub(name, "_bucket$", "", "jo")
   local gsub_b = ngx_re_gsub(gsub_a, "_count$", "", "jo")
@@ -951,8 +969,15 @@ function Prometheus.init(dict_name, options_or_prefix)
     self.prefix = options_or_prefix.prefix or ""
     self.error_metric_name = options_or_prefix.error_metric_name or
       DEFAULT_ERROR_METRIC_NAME
-    self.sync_interval = options_or_prefix.sync_interval or
-      DEFAULT_SYNC_INTERVAL
+    if options_or_prefix.sync_interval ~= nil then
+      local si = to_finite_number(options_or_prefix.sync_interval)
+      if not si or si <= 0 then
+        error("expect sync_interval to be a positive number", 2)
+      end
+      self.sync_interval = si
+    else
+      self.sync_interval = DEFAULT_SYNC_INTERVAL
+    end
     if options_or_prefix.lookup_max_size ~= nil then
       local lms = tonumber(options_or_prefix.lookup_max_size)
       if not lms or lms ~= lms or lms <= 0 or lms == math_huge then
@@ -1028,7 +1053,15 @@ function Prometheus:init_worker(sync_interval)
       "Instead, call Prometheus:init() in the init_worker_by_lua_block")
     return
   end
-  self.sync_interval = sync_interval or self.sync_interval or DEFAULT_SYNC_INTERVAL
+  if sync_interval ~= nil then
+    local si = to_finite_number(sync_interval)
+    if not si or si <= 0 then
+      error("expect sync_interval to be a positive number", 2)
+    end
+    self.sync_interval = si
+  else
+    self.sync_interval = self.sync_interval or DEFAULT_SYNC_INTERVAL
+  end
   local counter_instance, err = resty_counter_lib.new(
     self.dict_name, self.sync_interval, self.error_metric_name,
     self.key_index.kp, self.key_index.watermark_bytes > 0)

@@ -450,6 +450,9 @@ local function alloc_monotonic_sid_locked(self)
   local kp = self.kp
   local new_sid, sid_err, forcible = dict:incr(self.next_sid_key, 1, 0)
   if not new_sid or sid_err then
+    if sid_err == "no memory" then
+      return nil, "no memory", false
+    end
     return nil, "Unexpected error allocating sid: " .. tostring(sid_err), false
   end
   if new_sid <= self.known_next_sid then
@@ -557,7 +560,7 @@ local function ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
     return true, nil, false, sid, sid_bytes
   end
   local set_fn = dict.safe_set or dict.set
-  local new_max_slot = max_slot or rec_max_slot or 0
+  local new_max_slot = math_max(max_slot or 0, rec_max_slot or 0)
   local lkey = kp .. "L" .. sid_bytes
   if dict:get(lkey) ~= nil then
     local new_sval = pack_srecord(
@@ -567,6 +570,7 @@ local function ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
       return false, err_s or "lru eviction", false, nil, nil
     end
     dict:delete(lkey)
+    bump_del_ver(self)
     return true, nil, false, sid, sid_bytes
   end
   if delete_series_locked(self, sid, sid_bytes, sval) then
@@ -606,7 +610,7 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
     return false, "reclaimed", false, nil, nil
   end
   local set_fn = dict.safe_set or dict.set
-  local new_max_slot = max_slot or rec_max_slot or 0
+  local new_max_slot = math_max(max_slot or 0, rec_max_slot or 0)
   if not has_exp then
     local ok_l0, err_l0, f_l0 = set_fn(dict, kp .. "L" .. sid_bytes, 1, exptime)
     if f_l0 or not ok_l0 then
@@ -624,6 +628,7 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
     end
     self.has_expiring_entries = true
     set_fn(dict, self.has_exp_key, true)
+    bump_del_ver(self)
     return true, nil, false, sid, sid_bytes
   end
 
@@ -650,7 +655,9 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
     if err_code == "no memory" then
       local now = ngx.now and ngx.now() or 0
       if can_try_reclaim_expired(self, dict, now) then
-        reclaim_expired_batch_locked(self, 1024)
+        if reclaim_expired_batch_locked(self, 1024) == 0 then
+          arm_reclaim_cooldown(self, dict, now)
+        end
       end
       local cur_sval = dict:get(kp .. "S" .. sid_bytes)
       if cur_sval and delete_series_locked(self, sid, sid_bytes, cur_sval) then
@@ -665,6 +672,9 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
 
   local new_sid, alloc_err = alloc_monotonic_sid_locked(self)
   if not new_sid then
+    if alloc_err == "no memory" then
+      return reclaim_and_fallback_on_oom("no memory")
+    end
     local msg = (alloc_err == "max_repairs_exceeded") and "lru eviction" or alloc_err
     ngx.log(ngx.ERR, "error allocating sid on lease revival: ", msg)
     return false, msg, false, nil, nil
@@ -956,164 +966,189 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
 
   -- Allocate strictly monotonic 48-bit sid with bounded repair if next_sid was evicted
   local new_sid, sid_err, f1 = alloc_monotonic_sid_locked(self)
+  if not new_sid and sid_err == "no memory" and not did_reclaim then
+    local now_oom = ngx.now and ngx.now() or 0
+    if can_try_reclaim_expired(self, dict, now_oom) then
+      did_reclaim = true
+      if reclaim_expired_batch_locked(self, 1024) > 0 then
+        new_sid, sid_err, f1 = alloc_monotonic_sid_locked(self)
+      else
+        arm_reclaim_cooldown(self, dict, now_oom)
+      end
+    end
+  end
   if not new_sid then
+    if sid_err == "no memory" and did_reclaim then
+      arm_reclaim_cooldown(self, dict, ngx.now and ngx.now() or 0)
+    end
     release_lock(self)
-    if sid_err == "max_repairs_exceeded" then
+    if sid_err == "max_repairs_exceeded" or sid_err == "no memory" then
       return nil, nil, notify_full()
     end
     return nil, nil, sid_err
   end
 
-  local pos, f2
-  local pos_from_max = false
-  local free_top = dict:get(self.free_top_key) or 0
-  while free_top > 0 do
-    local fkey = kp .. "F" .. encode_u48(free_top)
-    local candidate = dict:get(fkey)
-    dict:delete(fkey)
-    dict:set(self.free_top_key, free_top - 1)
-    free_top = free_top - 1
-    if candidate and dict:get(kp .. "P" .. encode_u48(candidate)) == nil then
-      pos = candidate
-      break
-    end
-  end
-
-  if not pos then
-    local pos_err
-    pos, pos_err, f2 = dict:incr(self.max_pos_key, 1, 0)
-    if not pos or pos_err then
-      release_lock(self)
-      return nil, nil, "Unexpected error allocating pos: " .. tostring(pos_err)
-    end
-    if pos <= self.known_max_pos then
-      pos = self.known_max_pos + 1
-      dict:set(self.max_pos_key, pos)
-    end
-    local pos_repairs = 0
-    while dict:get(kp .. "P" .. encode_u48(pos)) ~= nil do
-      pos_repairs = pos_repairs + 1
-      if pos_repairs >= MAX_COUNTER_REPAIRS then
-        release_lock(self)
-        return nil, nil, notify_full()
-      end
-      pos, pos_err = dict:incr(self.max_pos_key, 1, pos)
-      if not pos or pos_err then
-        release_lock(self)
-        return nil, nil, "Unexpected error repairing pos: " .. tostring(pos_err)
-      end
-    end
-    pos_from_max = true
-  end
-
   local sid_bytes = encode_u48(new_sid)
-  local pos_bytes = encode_u48(pos)
   local has_exp = (exptime ~= nil and exptime > 0)
-  local sval = pack_srecord(pos_bytes, max_slot or 0, has_exp, metric_name, label_suffix)
-
   local safe_set = dict.safe_set or dict.set
-
-  local function rollback_pos()
-    if pos_from_max then
-      dict:incr(self.max_pos_key, -1, 0)
-      return
-    end
-    local top, terr = dict:incr(self.free_top_key, 1, 0)
-    if top and not terr then
-      local ok_f = safe_set(dict, kp .. "F" .. encode_u48(top), pos)
-      if not ok_f then
-        dict:incr(self.free_top_key, -1, 0)
-      end
-    end
-  end
-
   local vkey0 = kp .. "V" .. sid_bytes .. SLOT_BYTES[0]
   local do_prealloc = prealloc_slot0 and ((max_slot and max_slot > 0) or dict.safe_set ~= nil)
-  local f3, f4, f5, f6, f7
+  local pos, pos_from_max, f2, f3, f4, f5, f6, f7
 
-  if do_prealloc then
-    local ok_v0, err_v0
-    ok_v0, err_v0, f7 = safe_set(dict, vkey0, 0)
-    if not ok_v0 then
-      rollback_pos()
-      release_lock(self)
-      if err_v0 == "no memory" then
-        return nil, nil, notify_full()
+  local function try_commit_pos_and_keys()
+    pos = nil
+    pos_from_max = false
+    f2, f3, f4, f5, f6, f7 = nil, nil, nil, nil, nil, nil
+    local free_top = dict:get(self.free_top_key) or 0
+    while free_top > 0 do
+      local fkey = kp .. "F" .. encode_u48(free_top)
+      local candidate = dict:get(fkey)
+      dict:delete(fkey)
+      dict:set(self.free_top_key, free_top - 1)
+      free_top = free_top - 1
+      if candidate and dict:get(kp .. "P" .. encode_u48(candidate)) == nil then
+        pos = candidate
+        break
       end
-      return nil, nil, "Unexpected error preallocating value slot: " .. tostring(err_v0)
     end
-  end
 
-  if has_exp then
-    local ok_l, err_l
-    ok_l, err_l, f3 = safe_set(dict, kp .. "L" .. sid_bytes, 1, exptime)
-    if not ok_l then
+    if not pos then
+      local pos_err
+      pos, pos_err, f2 = dict:incr(self.max_pos_key, 1, 0)
+      if not pos or pos_err then
+        return false, "Unexpected error allocating pos: " .. tostring(pos_err),
+          (pos_err == "no memory")
+      end
+      if pos <= self.known_max_pos then
+        pos = self.known_max_pos + 1
+        dict:set(self.max_pos_key, pos)
+      end
+      local pos_repairs = 0
+      while dict:get(kp .. "P" .. encode_u48(pos)) ~= nil do
+        pos_repairs = pos_repairs + 1
+        if pos_repairs >= MAX_COUNTER_REPAIRS then
+          return false, nil, true
+        end
+        pos, pos_err = dict:incr(self.max_pos_key, 1, pos)
+        if not pos or pos_err then
+          return false, "Unexpected error repairing pos: " .. tostring(pos_err),
+            (pos_err == "no memory")
+        end
+      end
+      pos_from_max = true
+    end
+
+    local pos_bytes = encode_u48(pos)
+    local sval = pack_srecord(pos_bytes, max_slot or 0, has_exp, metric_name, label_suffix)
+
+    local function rollback_pos()
+      if pos_from_max then
+        dict:incr(self.max_pos_key, -1, 0)
+        return
+      end
+      local top, terr = dict:incr(self.free_top_key, 1, 0)
+      if top and not terr then
+        local ok_f = safe_set(dict, kp .. "F" .. encode_u48(top), pos)
+        if not ok_f then
+          dict:incr(self.free_top_key, -1, 0)
+        end
+      end
+    end
+
+    if do_prealloc then
+      local ok_v0, err_v0
+      ok_v0, err_v0, f7 = safe_set(dict, vkey0, 0)
+      if not ok_v0 then
+        rollback_pos()
+        return false, "Unexpected error preallocating value slot: " .. tostring(err_v0),
+          (err_v0 == "no memory")
+      end
+    end
+
+    if has_exp then
+      local ok_l, err_l
+      ok_l, err_l, f3 = safe_set(dict, kp .. "L" .. sid_bytes, 1, exptime)
+      if not ok_l then
+        if do_prealloc then
+          dict:delete(vkey0)
+        end
+        rollback_pos()
+        return false, "Unexpected error setting lease: " .. tostring(err_l),
+          (err_l == "no memory")
+      end
+      self.has_expiring_entries = true
+      safe_set(dict, self.has_exp_key, true)
+    end
+
+    local ok_s, err_s
+    ok_s, err_s, f4 = safe_set(dict, kp .. "S" .. sid_bytes, sval)
+    if not ok_s then
       if do_prealloc then
         dict:delete(vkey0)
       end
-      rollback_pos()
-      release_lock(self)
-      if err_l == "no memory" then
-        return nil, nil, notify_full()
+      if has_exp then
+        dict:delete(kp .. "L" .. sid_bytes)
       end
-      return nil, nil, "Unexpected error setting lease: " .. tostring(err_l)
+      rollback_pos()
+      return false, "Unexpected error setting series record: " .. tostring(err_s),
+        (err_s == "no memory")
     end
-    self.has_expiring_entries = true
-    safe_set(dict, self.has_exp_key, true)
+
+    local ok_d, err_d
+    ok_d, err_d, f5 = safe_set(dict, dkey, new_sid)
+    if not ok_d then
+      if do_prealloc then
+        dict:delete(vkey0)
+      end
+      dict:delete(kp .. "S" .. sid_bytes)
+      if has_exp then
+        dict:delete(kp .. "L" .. sid_bytes)
+      end
+      rollback_pos()
+      return false, "Unexpected error setting series lookup: " .. tostring(err_d),
+        (err_d == "no memory")
+    end
+
+    local ok_p, err_p
+    ok_p, err_p, f6 = safe_set(dict, kp .. "P" .. pos_bytes, new_sid)
+    if not ok_p then
+      if do_prealloc then
+        dict:delete(vkey0)
+      end
+      dict:delete(dkey)
+      dict:delete(kp .. "S" .. sid_bytes)
+      if has_exp then
+        dict:delete(kp .. "L" .. sid_bytes)
+      end
+      rollback_pos()
+      return false, "Unexpected error setting series position: " .. tostring(err_p),
+        (err_p == "no memory")
+    end
+
+    return true, nil, false
   end
 
-  local ok_s, err_s
-  ok_s, err_s, f4 = safe_set(dict, kp .. "S" .. sid_bytes, sval)
-  if not ok_s then
-    if do_prealloc then
-      dict:delete(vkey0)
+  local committed, commit_err, is_oom = try_commit_pos_and_keys()
+  if not committed and is_oom and not did_reclaim then
+    local now_oom = ngx.now and ngx.now() or 0
+    if can_try_reclaim_expired(self, dict, now_oom) then
+      did_reclaim = true
+      if reclaim_expired_batch_locked(self, 1024) > 0 then
+        committed, commit_err, is_oom = try_commit_pos_and_keys()
+      else
+        arm_reclaim_cooldown(self, dict, now_oom)
+      end
     end
-    if has_exp then
-      dict:delete(kp .. "L" .. sid_bytes)
-    end
-    rollback_pos()
-    release_lock(self)
-    if err_s == "no memory" then
-      return nil, nil, notify_full()
-    end
-    return nil, nil, "Unexpected error setting series record: " .. tostring(err_s)
   end
-
-  local ok_d, err_d
-  ok_d, err_d, f5 = safe_set(dict, dkey, new_sid)
-  if not ok_d then
-    if do_prealloc then
-      dict:delete(vkey0)
+  if not committed then
+    if is_oom and did_reclaim then
+      arm_reclaim_cooldown(self, dict, ngx.now and ngx.now() or 0)
     end
-    dict:delete(kp .. "S" .. sid_bytes)
-    if has_exp then
-      dict:delete(kp .. "L" .. sid_bytes)
-    end
-    rollback_pos()
     release_lock(self)
-    if err_d == "no memory" then
+    if is_oom then
       return nil, nil, notify_full()
     end
-    return nil, nil, "Unexpected error setting series lookup: " .. tostring(err_d)
-  end
-
-  local ok_p, err_p
-  ok_p, err_p, f6 = safe_set(dict, kp .. "P" .. pos_bytes, new_sid)
-  if not ok_p then
-    if do_prealloc then
-      dict:delete(vkey0)
-    end
-    dict:delete(dkey)
-    dict:delete(kp .. "S" .. sid_bytes)
-    if has_exp then
-      dict:delete(kp .. "L" .. sid_bytes)
-    end
-    rollback_pos()
-    release_lock(self)
-    if err_p == "no memory" then
-      return nil, nil, notify_full()
-    end
-    return nil, nil, "Unexpected error setting series position: " .. tostring(err_p)
+    return nil, nil, commit_err
   end
 
   if pos_from_max and pos > self.known_max_pos then
@@ -1147,6 +1182,12 @@ end
 -- Unified registration entry point supporting both v2 structured specs and
 -- v1 KeyIndex:add(key_or_keys, err_msg_lru_eviction, exptime) callers/hooks.
 function SeriesStore:add(key_or_spec, err_msg_lru_eviction, exptime)
+  if exptime ~= nil then
+    exptime = tonumber(exptime)
+    if not exptime or exptime ~= exptime or exptime < 0 or exptime == 1 / 0 then
+      return "Invalid exptime"
+    end
+  end
   if type(key_or_spec) == "table" and key_or_spec.metric_name ~= nil then
     local sid, sid_bytes, err, revived = register_series_internal(
       self,
