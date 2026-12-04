@@ -1,49 +1,109 @@
--- Storage to keep track of used keys. Allows to atomically create, delete
--- and list keys. The keys are synchronized between nginx workers
--- using ngx.shared.dict. The whole purpose of this module is to avoid
--- using ngx.shared.dict:get_keys (see https://github.com/openresty/lua-nginx-module#ngxshareddictget_keys),
--- which blocks all workers and therefore it shouldn't be used with large
--- amounts of keys.
-local KeyIndex = {}
-KeyIndex.__index = KeyIndex
+-- SeriesStore: ID-addressed structured series directory in ngx.shared.DICT.
+--
+-- Key properties over v1 KeyIndex:
+-- 1. Stores 1 metadata entry per logical series (not 18 per histogram).
+-- 2. Eliminates cross-worker KeyIndex:sync_range(0..N) scans and per-worker
+--    full-key LuaJIT heap mirroring: workers resolve existing series in O(1)
+--    via "<kp>D<metric>\0<labels>" -> monotonic 48-bit sid.
+-- 3. Recycles dense scan positions (P<pos> -> sid) via a shared free-stack
+--    (F<top> -> pos) while keeping sid strictly monotonic (zero ABA hazard).
+-- 4. Uses a single per-series lease key ("<kp>L<sid>") for TTL expiry so cold
+--    histogram tail buckets never expire independently while a series is live.
 
--- Upper bound on how far a single add() call may advance key_count while it
--- repairs a counter that has fallen behind occupied slots (see the comment in
--- add()). It bounds the worst-case latency of one call; the advanced counter
--- is shared through the dict, so later calls resume where this one stopped
--- and the index converges even when far more slots need repairing.
-local MAX_KEY_COUNT_REPAIRS = 1000
+local counter_lib = require("prometheus_resty_counter")
+local encode_u48 = counter_lib.encode_u48
+local SLOT_BYTES = counter_lib.SLOT_BYTES
+
+local ngx = ngx
+local error = error
+local type = type
+local ipairs = ipairs
+local pcall = pcall
+local tonumber = tonumber
+local tostring = tostring
+local setmetatable = setmetatable
+local string_byte = string.byte
+local string_char = string.char
+local string_find = string.find
+local string_sub = string.sub
+local math_floor = math.floor
+local math_max = math.max
+local math_min = math.min
+
+local SeriesStore = {}
+SeriesStore.__index = SeriesStore
 
 local DEFAULT_REMOVE_EXPIRED_KEYS_INTERVAL = 600
-
--- Yield between groups of shared-dictionary TTL checks.
 local REMOVE_EXPIRED_KEYS_YIELD_EVERY = 500
+local MAX_COUNTER_REPAIRS = 1000
+local MAX_SHDICT_KEY_LEN = 65535
+local MAX_EXPTIME = 4294967296
+SeriesStore.REMOVE_EXPIRED_KEYS_YIELD_EVERY = REMOVE_EXPIRED_KEYS_YIELD_EVERY
 
-KeyIndex.REMOVE_EXPIRED_KEYS_YIELD_EVERY = REMOVE_EXPIRED_KEYS_YIELD_EVERY
+local function normalize_exptime(exptime)
+  if exptime == nil then
+    return nil, nil
+  end
+  local n = tonumber(exptime)
+  if not n or n ~= n or n < 0 or n > MAX_EXPTIME then
+    return nil, "Invalid exptime"
+  end
+  if n > 0 and n < 0.001 then
+    n = 0.001
+  end
+  return n, nil
+end
 
+local function decode_u48(str, offset)
+  offset = offset or 1
+  local b1, b2, b3, b4, b5, b6 = string_byte(str, offset, offset + 5)
+  if not b6 then
+    return nil
+  end
+  return (((((b1 * 256 + b2) * 256 + b3) * 256 + b4) * 256 + b5) * 256) + b6
+end
 
--- check and remove expired keys
-local function remove_expired_keys(premature, self)
+SeriesStore.decode_u48 = decode_u48
+
+local function encode_u16(n)
+  local lo = n % 256
+  local hi = math_floor((n - lo) / 256) % 256
+  return string_char(hi, lo)
+end
+
+local function decode_u16(str, offset)
+  local hi, lo = string_byte(str, offset, offset + 1)
+  if not lo then
+    return nil
+  end
+  return hi * 256 + lo
+end
+
+local can_yield_phases = {
+  rewrite = true,
+  access = true,
+  content = true,
+  timer = true,
+}
+
+local function remove_expired_keys_cb(premature, self)
   if not premature then
     self:remove_expired_keys()
   end
 end
 
-
 local function run_remove_expired_keys_every(self, interval)
-  local ok, err = ngx.timer.every(interval, remove_expired_keys, self)
+  local ok, err = ngx.timer.every(interval, remove_expired_keys_cb, self)
   if not ok then
     ngx.log(ngx.ERR, "failed to start the remove expired keys timer: ", err)
   end
 end
 
-
--- Stagger worker cleanup timers to avoid starting every scan together.
 local function start_remove_expired_keys_timer(self, interval)
   local id = ngx.worker.id() or 0
-  local count = ngx.worker.count()
+  local count = ngx.worker.count() or 1
 
-  local offset = interval * id / count
+  local offset = count > 0 and (interval * id / count) or 0
   if offset <= 0 then
     run_remove_expired_keys_every(self, interval)
     return
@@ -61,471 +121,1488 @@ local function start_remove_expired_keys_timer(self, interval)
   end
 end
 
-
--- remove_expired_keys_interval: seconds between cleanup rounds; 0 or less
--- starts no cleanup timer. auto_flush_expired: false leaves
--- dict:flush_expired() to the caller.
-function KeyIndex.new(shared_dict, prefix, remove_expired_keys_interval,
-                      auto_flush_expired)
-  local self = setmetatable({}, KeyIndex)
-  self.dict = shared_dict
-  self.key_prefix = prefix .. "key_"
-  self.delete_count = prefix .. "delete_count"
-  self.key_count = prefix .. "key_count"
-  self.generation = prefix .. "generation"
-  self.flush_marker = prefix .. "flush_expired"
-  self.last = 0
-  self.deleted = 0
-  self.keys = {}
-  self.index = {}
-  self.aliases = {}
-  self.expire_keys = {}
-
-  local interval = remove_expired_keys_interval or
-    DEFAULT_REMOVE_EXPIRED_KEYS_INTERVAL
-  self.remove_expired_keys_interval = interval
-  -- The dict truncates exptime to milliseconds, and 0 would never expire.
-  self.flush_marker_ttl = math.max(interval, 0.001)
-  -- the flush marker expires after the interval, so it needs a positive one
-  self.auto_flush_expired = auto_flush_expired ~= false and interval > 0
-  if interval > 0 then
-    start_remove_expired_keys_timer(self, interval)
+local function acquire_lock(self, timeout_sec)
+  local dict = self.dict
+  local lock_key = self.lock_key
+  local wait_s = timeout_sec or 0.05
+  local deadline = ngx.now and (ngx.now() + wait_s) or nil
+  local max_iters = ngx.update_time and 200000 or 2000
+  for i = 1, max_iters do
+    local ok, err = dict:add(lock_key, true, 5)
+    if ok then
+      return true
+    end
+    if err ~= "exists" then
+      return false, err
+    end
+    if i % 64 == 0 and ngx.get_phase and can_yield_phases[ngx.get_phase()] then
+      ngx.sleep(0.001)
+      if deadline and ngx.now() >= deadline then
+        break
+      end
+    elseif deadline and i % 512 == 0 then
+      if ngx.update_time then
+        ngx.update_time()
+      end
+      if ngx.now() >= deadline then
+        break
+      end
+    end
   end
+  return false, "lock timeout"
+end
+
+local function release_lock(self)
+  self.dict:delete(self.lock_key)
+end
+
+local function bump_del_ver(self)
+  local init = math_max(self.known_del_ver or 0,
+    math_floor((ngx.now and ngx.now() or 1) * 1000))
+  local v, verr, forcible = self.dict:incr(self.del_ver_key, 1, init)
+  if v and v <= (self.known_del_ver or 0) then
+    v = self.known_del_ver + 1
+    self.dict:set(self.del_ver_key, v)
+  end
+  if v then
+    self.known_del_ver = v
+  end
+  return v, verr, forcible
+end
+
+-- Packs/unpacks "<kp>S<sid>" binary record:
+-- bytes 1..6: pos (u48), byte 7: max_slot (u8), byte 8: has_exp (0/1),
+-- bytes 9..10: mlen (u16), bytes 11..(10+mlen): metric_name, rest: label_suffix
+local function pack_srecord(pos_bytes, max_slot, has_exp, metric_name, label_suffix)
+  local mlen = #metric_name
+  return pos_bytes
+    .. string_char(max_slot or 0, has_exp and 1 or 0)
+    .. encode_u16(mlen)
+    .. metric_name
+    .. label_suffix
+end
+
+local function unpack_srecord(sval)
+  if not sval or #sval < 10 then
+    return nil
+  end
+  local pos = decode_u48(sval, 1)
+  local max_slot = string_byte(sval, 7)
+  local has_exp = (string_byte(sval, 8) == 1)
+  local mlen = decode_u16(sval, 9)
+  if not mlen or #sval < 10 + mlen then
+    return nil
+  end
+  local metric_name = string_sub(sval, 11, 10 + mlen)
+  local label_suffix = string_sub(sval, 11 + mlen)
+  return pos, max_slot, has_exp, metric_name, label_suffix
+end
+
+SeriesStore.pack_srecord = pack_srecord
+SeriesStore.unpack_srecord = unpack_srecord
+
+-- Packs/unpacks shared metric family metadata ("<kp>M<metric_name>") so peer
+-- Prometheus instances sharing a dict can render metrics they did not register.
+function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_only)
+  local dict = self.dict
+  local mkey = self.kp .. "M" .. metric_name
+  if #mkey > MAX_SHDICT_KEY_LEN then
+    return
+  end
+  local existing = dict:get(mkey)
+  if warm_only and existing ~= nil then
+    return
+  end
+  local has_help = (help ~= nil and help ~= false) and 1 or 0
+  local hstr = has_help == 1 and tostring(help) or ""
+  if #hstr > MAX_SHDICT_KEY_LEN then
+    local cut = MAX_SHDICT_KEY_LEN
+    while cut > 0 and string_byte(hstr, cut) >= 0x80
+        and string_byte(hstr, cut) <= 0xBF do
+      cut = cut - 1
+    end
+    if cut > 0 and string_byte(hstr, cut) >= 0xC0 then
+      cut = cut - 1
+    end
+    local bs = 0
+    while cut - bs >= 1 and string_byte(hstr, cut - bs) == 0x5C do
+      bs = bs + 1
+    end
+    if bs % 2 == 1 then
+      cut = cut - 1
+    end
+    hstr = string_sub(hstr, 1, cut)
+  end
+  local bcnt = le_suffixes and #le_suffixes or 0
+  local buf = string_char(typ, has_help) .. encode_u16(#hstr) .. hstr .. string_char(bcnt)
+  for i = 1, bcnt do
+    local s = le_suffixes[i]
+    buf = buf .. encode_u16(#s) .. s
+  end
+  if existing == buf then
+    return
+  end
+  local set_fn = dict.safe_set or dict.set
+  local locked = acquire_lock(self, 2)
+  if not locked then
+    return
+  end
+  existing = dict:get(mkey)
+  if existing == buf then
+    release_lock(self)
+    return
+  end
+  local wipe_old = false
+  local cutoff_sid
+  if existing ~= nil then
+    local old = self:get_metric_meta(metric_name)
+    local shape_changed = (not old) or (old.typ ~= typ) or (old.bucket_count ~= bcnt)
+    if not shape_changed and bcnt > 0 then
+      for i = 1, bcnt do
+        if not old.le_suffixes or old.le_suffixes[i] ~= le_suffixes[i] then
+          shape_changed = true
+          break
+        end
+      end
+    end
+    if shape_changed then
+      wipe_old = true
+      cutoff_sid = math_max(dict:get(self.next_sid_key) or 0, self.known_next_sid)
+      if cutoff_sid <= 0 then
+        cutoff_sid = nil
+      end
+    end
+  end
+  local wrote_meta, meta_err = set_fn(dict, mkey, buf)
+  release_lock(self)
+  if wipe_old then
+    self:remove_metric(metric_name, cutoff_sid)
+    if not wrote_meta and meta_err == "no memory" then
+      local locked2 = acquire_lock(self, 2)
+      if locked2 then
+        set_fn(dict, mkey, buf)
+        release_lock(self)
+      end
+    end
+  end
+end
+
+function SeriesStore:get_metric_meta(metric_name)
+  local mkey = self.kp .. "M" .. metric_name
+  if #mkey > MAX_SHDICT_KEY_LEN then
+    return nil
+  end
+  local raw = self.dict:get(mkey)
+  if not raw or #raw < 5 then
+    return nil
+  end
+  local typ = string_byte(raw, 1)
+  local has_help = (string_byte(raw, 2) == 1)
+  local hlen = decode_u16(raw, 3)
+  if not hlen or #raw < 5 + hlen then
+    return nil
+  end
+  local help = has_help and string_sub(raw, 5, 4 + hlen) or nil
+  local bcnt = string_byte(raw, 5 + hlen)
+  local le_suffixes
+  if bcnt and bcnt > 0 then
+    le_suffixes = {}
+    local idx = 6 + hlen
+    for i = 1, bcnt do
+      local slen = decode_u16(raw, idx)
+      if not slen or #raw < idx + 1 + slen then
+        return nil
+      end
+      le_suffixes[i] = string_sub(raw, idx + 2, idx + 1 + slen)
+      idx = idx + 2 + slen
+    end
+  end
+  return {
+    name = metric_name,
+    typ = typ,
+    help = help,
+    bucket_count = bcnt or 0,
+    le_suffixes = le_suffixes,
+  }
+end
+
+function SeriesStore:start_timer()
+  if self.remove_expired_keys_interval > 0 and not self.timer_started then
+    self.timer_started = true
+    start_remove_expired_keys_timer(self, self.remove_expired_keys_interval)
+  end
+end
+
+function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
+                         auto_flush_expired, watermark_free_ratio, on_full_callback)
+  local self = setmetatable({}, SeriesStore)
+  prefix = prefix or "__ngx_prom__"
+  self.dict = shared_dict
+  self.prefix = prefix
+  -- Keep 1-byte "\255" prefix for the standard "__ngx_prom__" namespace so
+  -- value slot keys stay 9 bytes (128B slab), while isolating custom prefixes.
+  self.kp = (prefix == "__ngx_prom__") and "\255"
+    or (prefix == "" and "\0\255" or (prefix .. "\255"))
+  self.schema_key = prefix .. "schema_ver"
+  self.lock_key = prefix .. "v2_idx_lock"
+  self.next_sid_key = prefix .. "v2_next_sid"
+  self.max_pos_key = prefix .. "v2_max_pos"
+  self.free_top_key = prefix .. "v2_free_top"
+  self.active_cnt_key = prefix .. "v2_active_series"
+  self.has_exp_key = prefix .. "v2_has_expiring"
+  self.del_ver_key = prefix .. "v2_del_ver"
+  self.flush_marker = prefix .. "flush_expired"
+  self.wm_flush_key = prefix .. "v2_wm_flush"
+  self.reclaim_cursor_key = prefix .. "v2_reclaim_cur"
+  self.wm_flush_cooldown_until = 0
+  self.on_full_callback = on_full_callback
+  self.known_next_sid = shared_dict:get(self.next_sid_key) or 0
+  self.known_max_pos = shared_dict:get(self.max_pos_key) or 0
+  self.known_del_ver = shared_dict:get(self.del_ver_key) or 0
+  self.has_expiring_entries = (shared_dict:get(self.has_exp_key) == true)
+  self.timer_started = false
+
+  local is_default_ratio = (watermark_free_ratio == nil)
+  local ratio = is_default_ratio and 0.05 or tonumber(watermark_free_ratio)
+  if not ratio or ratio ~= ratio or ratio < 0 or ratio >= 1 then
+    error("expect watermark_free_ratio to be a number in [0, 1)", 2)
+  end
+  self.watermark_free_ratio = ratio
+  if shared_dict.capacity and ratio > 0 then
+    local cap = shared_dict:capacity()
+    local raw_wm = cap * ratio
+    if is_default_ratio then
+      local min_wm = math_min(65536, cap * 0.1)
+      self.watermark_bytes = math_min(math_max(raw_wm, min_wm), 8 * 1048576)
+    else
+      self.watermark_bytes = math_min(raw_wm, cap)
+    end
+  else
+    self.watermark_bytes = 0
+  end
+
+  -- Clean cross-generation hot-reload migration from v1 flat keys if needed.
+  -- Re-assert lock_key immediately after flush_all() because flush_all() marks
+  -- every entry (including lock_key itself) as expired.
+  if shared_dict:get(self.schema_key) ~= 2 then
+    local locked, lerr = acquire_lock(self, 2)
+    if locked then
+      if shared_dict:get(self.schema_key) ~= 2 then
+        local is_v2 = shared_dict:get(self.next_sid_key) ~= nil
+          or shared_dict:get(self.max_pos_key) ~= nil
+        local has_v1 = shared_dict:get(prefix .. "key_count") ~= nil
+          or shared_dict:get(prefix .. "generation") ~= nil
+          or shared_dict:get(prefix .. "delete_count") ~= nil
+          or shared_dict:get(prefix .. "key_1") ~= nil
+        if not is_v2 and has_v1 and shared_dict.flush_all then
+          shared_dict:flush_all()
+          shared_dict:set(self.lock_key, true, 5)
+          shared_dict:set(self.schema_key, 2)
+          if shared_dict.flush_expired then
+            shared_dict:flush_expired()
+          end
+        else
+          shared_dict:set(self.schema_key, 2)
+        end
+      end
+      release_lock(self)
+    else
+      ngx.log(ngx.ERR, "failed to acquire lock for v2 schema init: ", tostring(lerr))
+    end
+  end
+
+  local interval = remove_expired_keys_interval or DEFAULT_REMOVE_EXPIRED_KEYS_INTERVAL
+  self.remove_expired_keys_interval = interval
+  self.flush_marker_ttl = math_max(interval, 0.001)
+  self.auto_flush_expired = auto_flush_expired ~= false and interval > 0
+  if interval > 0 and (not ngx.get_phase or ngx.get_phase() ~= "init") then
+    self:start_timer()
+  end
+
   return self
 end
 
--- ttl() reports a node that expired exactly 5ms ago as "not found" too: the
--- C function returns expires - now in milliseconds, and -5 is NGX_DECLINED.
--- Forgetting that node would hide it once expire() revives it in place.
-local function slot_gone(self, i, err)
-  return err == "not found" and self.dict:get_stale(self.key_prefix .. i) == nil
+-- Reads max_pos while self-healing if v2_max_pos was LRU-evicted.
+function SeriesStore:get_max_pos()
+  local dict = self.dict
+  local mp = dict:get(self.max_pos_key) or 0
+  if mp < self.known_max_pos then
+    dict:set(self.max_pos_key, self.known_max_pos)
+    return self.known_max_pos
+  end
+  self.known_max_pos = mp
+  return mp
 end
 
--- Drops the worker-local references to the slots that are gone.
-local function remove_expired_slots(self)
-  -- Snapshot due slots before yielding: add() may mutate expire_keys while
-  -- this coroutine is suspended. Future deadlines need no dictionary lookup.
-  local now = ngx.now()
-  local due = {}
-  for i, deadline in pairs(self.expire_keys) do
-    if deadline <= now then
-      due[#due + 1] = i
+-- Internal helper: must be called while holding idx_lock.
+local function delete_series_locked(self, sid, sid_bytes, sval)
+  local dict = self.dict
+  local kp = self.kp
+  local pos, max_slot, _, metric_name, label_suffix = unpack_srecord(sval)
+  if not pos then
+    dict:delete(kp .. "S" .. sid_bytes)
+    return false
+  end
+
+  local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
+  if #dkey <= MAX_SHDICT_KEY_LEN and dict:get(dkey) == sid then
+    dict:delete(dkey)
+  end
+
+  dict:delete(kp .. "S" .. sid_bytes)
+  dict:delete(kp .. "L" .. sid_bytes)
+
+  local vprefix = kp .. "V" .. sid_bytes
+  for s = 0, max_slot do
+    dict:delete(vprefix .. SLOT_BYTES[s])
+  end
+
+  local pkey = kp .. "P" .. encode_u48(pos)
+  if dict:get(pkey) == sid then
+    dict:delete(pkey)
+    local top, err = dict:incr(self.free_top_key, 1, 0)
+    if top and not err then
+      local set_fn = dict.safe_set or dict.set
+      local ok_f = set_fn(dict, kp .. "F" .. encode_u48(top), pos)
+      if not ok_f then
+        dict:incr(self.free_top_key, -1, 0)
+        if pos == dict:get(self.max_pos_key) then
+          local np = dict:incr(self.max_pos_key, -1, 0)
+          if np and np < self.known_max_pos then
+            self.known_max_pos = np
+          end
+        end
+      end
     end
   end
 
-  for j, i in ipairs(due) do
-    if j > 1 and (j - 1) % REMOVE_EXPIRED_KEYS_YIELD_EVERY == 0 then
+  local ac = dict:incr(self.active_cnt_key, -1, 0)
+  if ac and ac < 0 then
+    dict:set(self.active_cnt_key, 0)
+  end
+  local mcnt_key = self.prefix .. "mcnt:" .. metric_name
+  local mc = dict:incr(mcnt_key, -1, 0)
+  if mc and mc < 0 then
+    dict:set(mcnt_key, 0)
+  end
+  return true
+end
+
+local function alloc_monotonic_sid_locked(self)
+  local dict = self.dict
+  local kp = self.kp
+  local new_sid, sid_err, forcible = dict:incr(self.next_sid_key, 1, 0)
+  if not new_sid or sid_err then
+    if sid_err == "no memory" then
+      return nil, "no memory", false
+    end
+    return nil, "Unexpected error allocating sid: " .. tostring(sid_err), false
+  end
+  if new_sid <= self.known_next_sid then
+    new_sid = self.known_next_sid + 1
+    dict:set(self.next_sid_key, new_sid)
+  end
+  local sid_repairs = 0
+  while dict:get(kp .. "S" .. encode_u48(new_sid)) ~= nil do
+    sid_repairs = sid_repairs + 1
+    if sid_repairs >= MAX_COUNTER_REPAIRS then
+      return nil, "max_repairs_exceeded", forcible
+    end
+    new_sid, sid_err = dict:incr(self.next_sid_key, 1, new_sid)
+    if not new_sid or sid_err then
+      return nil, "Unexpected error repairing sid: " .. tostring(sid_err), forcible
+    end
+  end
+  if new_sid > self.known_next_sid then
+    self.known_next_sid = new_sid
+  end
+  return new_sid, nil, forcible
+end
+
+local function is_below_watermark(self, dict)
+  if self.watermark_bytes <= 0 or not dict.free_space then
+    return false
+  end
+  local free = dict:free_space()
+  if free >= self.watermark_bytes then
+    return false
+  end
+  if (dict:get(self.free_top_key) or 0) > 0 then
+    return free < math_floor(self.watermark_bytes * 0.5)
+  end
+  return true
+end
+
+local function can_try_reclaim_expired(self, dict, now)
+  if not (self.has_expiring_entries or dict:get(self.has_exp_key) == true) then
+    return false
+  end
+  return now >= self.wm_flush_cooldown_until and dict:get(self.wm_flush_key) == nil
+end
+
+local function arm_reclaim_cooldown(self, dict, now)
+  self.wm_flush_cooldown_until = now + 0.2
+  if dict.safe_add then
+    dict:safe_add(self.wm_flush_key, true, 0.2)
+  end
+end
+
+-- Must be called while holding idx_lock.
+local function reclaim_expired_batch_locked(self, max_scan)
+  local dict = self.dict
+  local max_pos = self:get_max_pos()
+  if max_pos <= 0 then
+    return 0
+  end
+  local kp = self.kp
+  local limit = math_min(max_pos, max_scan or 1024)
+  local cur = dict:get(self.reclaim_cursor_key) or 0
+  local reclaimed = 0
+  for _ = 1, limit do
+    cur = (cur % max_pos) + 1
+    local sid = dict:get(kp .. "P" .. encode_u48(cur))
+    if sid then
+      local sb = encode_u48(sid)
+      local sval = dict:get(kp .. "S" .. sb)
+      if sval then
+        local _, _, has_exp = unpack_srecord(sval)
+        if has_exp and dict:get(kp .. "L" .. sb) == nil then
+          if delete_series_locked(self, sid, sb, sval) then
+            reclaimed = reclaimed + 1
+            if reclaimed >= 32 then
+              break
+            end
+          end
+        end
+      end
+    end
+  end
+  local set_fn = dict.safe_set or dict.set
+  set_fn(dict, self.reclaim_cursor_key, cur)
+  if reclaimed > 0 then
+    bump_del_ver(self)
+  end
+  if self.auto_flush_expired and dict.flush_expired then
+    dict:flush_expired(256)
+  end
+  return reclaimed
+end
+
+local function ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
+  local dict = self.dict
+  local kp = self.kp
+  local sval = dict:get(kp .. "S" .. sid_bytes)
+  if sval == nil then
+    return false, "reclaimed", false, nil, nil
+  end
+  local pos, rec_max_slot, has_exp, metric_name, label_suffix = unpack_srecord(sval)
+  if not pos then
+    return false, "reclaimed", false, nil, nil
+  end
+  if not has_exp then
+    return true, nil, false, sid, sid_bytes
+  end
+  local set_fn = dict.safe_set or dict.set
+  local new_max_slot = math_max(max_slot or 0, rec_max_slot or 0)
+  local lkey = kp .. "L" .. sid_bytes
+  if dict:get(lkey) ~= nil then
+    local new_sval = pack_srecord(
+      encode_u48(pos), new_max_slot, false, metric_name, label_suffix)
+    local ok_s, err_s, f_s = set_fn(dict, kp .. "S" .. sid_bytes, new_sval)
+    if f_s or not ok_s then
+      return false, err_s or "lru eviction", false, nil, nil
+    end
+    dict:delete(lkey)
+    bump_del_ver(self)
+    return true, nil, false, sid, sid_bytes
+  end
+  if delete_series_locked(self, sid, sid_bytes, sval) then
+    bump_del_ver(self)
+  end
+  return false, "reclaimed", false, nil, nil
+end
+
+function SeriesStore:ensure_no_expiry(sid, sid_bytes, max_slot)
+  local sval = self.dict:get(self.kp .. "S" .. sid_bytes)
+  if sval == nil then
+    return false, "reclaimed", false, nil, nil
+  end
+  if string_byte(sval, 8) ~= 1 then
+    return true, nil, false, sid, sid_bytes
+  end
+  local locked, lock_err = acquire_lock(self)
+  if not locked then
+    return false, "Failed to acquire series index lock: " .. tostring(lock_err),
+      false, nil, nil
+  end
+  local ok, err, rev, nsid, nsb = ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
+  release_lock(self)
+  return ok, err, rev, nsid, nsb
+end
+
+local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_slot,
+                                            prealloc_slot0)
+  local dict = self.dict
+  local kp = self.kp
+  local sval = dict:get(kp .. "S" .. sid_bytes)
+  if sval == nil then
+    return false, "reclaimed", false, nil, nil
+  end
+  local pos, rec_max_slot, has_exp, metric_name, label_suffix = unpack_srecord(sval)
+  if not pos then
+    return false, "reclaimed", false, nil, nil
+  end
+  local set_fn = dict.safe_set or dict.set
+  local new_max_slot = math_max(max_slot or 0, rec_max_slot or 0)
+  if not has_exp then
+    local ok_l0, err_l0, f_l0 = set_fn(dict, kp .. "L" .. sid_bytes, 1, exptime)
+    if f_l0 or not ok_l0 then
+      if ok_l0 then
+        dict:delete(kp .. "L" .. sid_bytes)
+      end
+      return false, err_l0 or "lru eviction", false, nil, nil
+    end
+    local up_sval = pack_srecord(
+      encode_u48(pos), new_max_slot, true, metric_name, label_suffix)
+    local ok_s0, err_s0, f_s0 = set_fn(dict, kp .. "S" .. sid_bytes, up_sval)
+    if f_s0 or not ok_s0 then
+      dict:delete(kp .. "L" .. sid_bytes)
+      return false, err_s0 or "lru eviction", false, nil, nil
+    end
+    self.has_expiring_entries = true
+    set_fn(dict, self.has_exp_key, true)
+    bump_del_ver(self)
+    return true, nil, false, sid, sid_bytes
+  end
+
+  local lkey = kp .. "L" .. sid_bytes
+  if dict:get(lkey) ~= nil then
+    local ok, err = dict:expire(lkey, exptime)
+    if ok then
+      return true, nil, false, sid, sid_bytes
+    end
+    if err ~= "not found" then
+      ngx.log(ngx.ERR, "error renewing lease in shdict: ", err)
+      return false, err, false, nil, nil
+    end
+  end
+  dict:delete(lkey)
+  dict:delete(kp .. "S" .. sid_bytes)
+
+  local vprefix_old = kp .. "V" .. sid_bytes
+  local wipe_max = math_max(new_max_slot, rec_max_slot or 0)
+  for s = 0, wipe_max do
+    dict:delete(vprefix_old .. SLOT_BYTES[s])
+  end
+
+  local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
+  local pos_bytes = encode_u48(pos)
+  local pkey = kp .. "P" .. pos_bytes
+
+  local function cleanup_aborted_revival()
+    if #dkey <= MAX_SHDICT_KEY_LEN and dict:get(dkey) == sid then
+      dict:delete(dkey)
+    end
+    if dict:get(pkey) == sid then
+      dict:delete(pkey)
+      local top, terr = dict:incr(self.free_top_key, 1, 0)
+      if top and not terr then
+        if not set_fn(dict, kp .. "F" .. encode_u48(top), pos) then
+          dict:incr(self.free_top_key, -1, 0)
+          if pos == dict:get(self.max_pos_key) then
+            local np = dict:incr(self.max_pos_key, -1, 0)
+            if np and np < self.known_max_pos then
+              self.known_max_pos = np
+            end
+          end
+        end
+      end
+    end
+    local ac = dict:incr(self.active_cnt_key, -1, 0)
+    if ac and ac < 0 then
+      dict:set(self.active_cnt_key, 0)
+    end
+    local mcnt_key = self.prefix .. "mcnt:" .. metric_name
+    local mc = dict:incr(mcnt_key, -1, 0)
+    if mc and mc < 0 then
+      dict:set(mcnt_key, 0)
+    end
+    bump_del_ver(self)
+  end
+
+  local function attempt_revive()
+    local new_sid, alloc_err = alloc_monotonic_sid_locked(self)
+    if not new_sid then
+      local is_oom = (alloc_err == "no memory")
+      local msg = (alloc_err == "max_repairs_exceeded") and "lru eviction" or alloc_err
+      return nil, nil, msg, is_oom
+    end
+
+    local new_sid_bytes = encode_u48(new_sid)
+    local new_sval = pack_srecord(pos_bytes, new_max_slot, true, metric_name, label_suffix)
+    local do_prealloc = (prealloc_slot0 == true)
+    local vkey0 = kp .. "V" .. new_sid_bytes .. SLOT_BYTES[0]
+
+    if do_prealloc then
+      local ok_v, err_v, f_v = set_fn(dict, vkey0, 0)
+      if f_v or not ok_v then
+        if ok_v then
+          dict:delete(vkey0)
+        end
+        return nil, nil, err_v or "lru eviction", (err_v == "no memory")
+      end
+    end
+
+    local ok_l, err_l, f_l = set_fn(dict, kp .. "L" .. new_sid_bytes, 1, exptime)
+    if f_l or not ok_l then
+      if do_prealloc then
+        dict:delete(vkey0)
+      end
+      if ok_l then
+        dict:delete(kp .. "L" .. new_sid_bytes)
+      end
+      return nil, nil, err_l or "lru eviction", (err_l == "no memory")
+    end
+
+    local ok_s, err_s, f_s = set_fn(dict, kp .. "S" .. new_sid_bytes, new_sval)
+    if f_s or not ok_s then
+      if do_prealloc then
+        dict:delete(vkey0)
+      end
+      if ok_s then
+        dict:delete(kp .. "S" .. new_sid_bytes)
+      end
+      dict:delete(kp .. "L" .. new_sid_bytes)
+      return nil, nil, err_s or "lru eviction", (err_s == "no memory")
+    end
+
+    local ok_d, err_d, f_d = set_fn(dict, dkey, new_sid)
+    if f_d or not ok_d then
+      if ok_d then
+        set_fn(dict, dkey, sid)
+      end
+      if do_prealloc then
+        dict:delete(vkey0)
+      end
+      dict:delete(kp .. "S" .. new_sid_bytes)
+      dict:delete(kp .. "L" .. new_sid_bytes)
+      return nil, nil, err_d or "lru eviction", (err_d == "no memory")
+    end
+
+    local ok_p, err_p, f_p = set_fn(dict, pkey, new_sid)
+    if f_p or not ok_p then
+      if ok_p then
+        set_fn(dict, pkey, sid)
+      end
+      set_fn(dict, dkey, sid)
+      if do_prealloc then
+        dict:delete(vkey0)
+      end
+      dict:delete(kp .. "S" .. new_sid_bytes)
+      dict:delete(kp .. "L" .. new_sid_bytes)
+      return nil, nil, err_p or "lru eviction", (err_p == "no memory")
+    end
+
+    return new_sid, new_sid_bytes, nil, false
+  end
+
+  local new_sid, new_sid_bytes, rev_err, is_oom = attempt_revive()
+  if not new_sid and is_oom then
+    local now = ngx.now and ngx.now() or 0
+    if can_try_reclaim_expired(self, dict, now) then
+      if reclaim_expired_batch_locked(self, 1024) > 0 then
+        new_sid, new_sid_bytes, rev_err, is_oom = attempt_revive()
+      else
+        arm_reclaim_cooldown(self, dict, now)
+      end
+    end
+  end
+  if not new_sid then
+    if is_oom then
+      arm_reclaim_cooldown(self, dict, ngx.now and ngx.now() or 0)
+    end
+    cleanup_aborted_revival()
+    if not is_oom then
+      ngx.log(ngx.ERR, "error reviving lease in shdict: ", rev_err)
+    end
+    return false, is_oom and "no memory" or rev_err, false, nil, nil
+  end
+
+  bump_del_ver(self)
+  return true, nil, true, new_sid, new_sid_bytes
+end
+
+function SeriesStore:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot,
+                                           prealloc_slot0)
+  local exp_err
+  exptime, exp_err = normalize_exptime(exptime)
+  if exp_err or not exptime or exptime <= 0 then
+    return false, exp_err or "Invalid exptime", false, nil, nil
+  end
+  local dict = self.dict
+  local kp = self.kp
+  local lkey = kp .. "L" .. sid_bytes
+  if dict:get(lkey) ~= nil then
+    local can_fast_expire = true
+    if dict.ttl then
+      local rem_ttl = dict:ttl(lkey)
+      can_fast_expire = (rem_ttl ~= nil and rem_ttl > 0.05)
+    end
+    if can_fast_expire then
+      local ok, err = dict:expire(lkey, exptime)
+      if ok then
+        if dict:get(kp .. "S" .. sid_bytes) == nil then
+          dict:delete(lkey)
+          return false, "reclaimed", false, nil, nil
+        end
+        return true, nil, false, sid, sid_bytes
+      end
+      if err ~= "not found" then
+        ngx.log(ngx.ERR, "error renewing lease in shdict: ", err)
+        return false, err, false, nil, nil
+      end
+    end
+  elseif dict:get(kp .. "S" .. sid_bytes) == nil then
+    return false, "reclaimed", false, nil, nil
+  end
+
+  local locked, lock_err = acquire_lock(self)
+  if not locked then
+    return false, "Failed to acquire series index lock: " .. tostring(lock_err),
+      false, nil, nil
+  end
+  local ok, err, revived, nsid, nsb =
+    renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_slot, prealloc_slot0)
+  release_lock(self)
+  return ok, err, revived, nsid, nsb
+end
+
+-- Fast lock-free lookup for an already-registered series in shared_dict.
+-- Returns: sid, sid_bytes, err_msg, revived
+function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
+                                prealloc_slot0)
+  local exp_err
+  exptime, exp_err = normalize_exptime(exptime)
+  if exp_err then
+    return nil, nil, exp_err, false
+  end
+  local dict = self.dict
+  local kp = self.kp
+  local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
+  if #metric_name > MAX_SHDICT_KEY_LEN or #dkey > MAX_SHDICT_KEY_LEN then
+    return nil, nil, "Series key exceeds maximum 65535-byte shared_dict key length", false
+  end
+  local sid = dict:get(dkey)
+  if not sid then
+    return nil, nil, nil, false
+  end
+  local sid_bytes = encode_u48(sid)
+  local revived = false
+  if exptime and exptime > 0 then
+    self.has_expiring_entries = true
+    local ok, lerr, rev, nsid, nsb =
+      self:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot, prealloc_slot0)
+    if not ok then
+      if lerr == "reclaimed" then
+        return nil, nil, nil, false
+      end
+      return nil, nil, lerr, false
+    end
+    revived = rev
+    if nsid then
+      sid = nsid
+      sid_bytes = nsb
+    end
+  else
+    local ok, lerr = self:ensure_no_expiry(sid, sid_bytes, max_slot)
+    if not ok then
+      if lerr == "reclaimed" then
+        return nil, nil, nil, false
+      end
+      return nil, nil, lerr, false
+    end
+  end
+  return sid, sid_bytes, nil, revived
+end
+
+local function register_series_internal(self, metric_name, label_suffix, max_slot,
+                                        exptime, err_msg_lru_eviction, max_series,
+                                        prealloc_slot0, bypass_watermark)
+  local dict = self.dict
+  local kp = self.kp
+  local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
+  if #metric_name > MAX_SHDICT_KEY_LEN or #dkey > MAX_SHDICT_KEY_LEN then
+    return nil, nil, "Series key exceeds maximum 65535-byte shared_dict key length", false
+  end
+
+  local full_err_msg = err_msg_lru_eviction or "lru eviction"
+  local sid = dict:get(dkey)
+  if sid then
+    local sid_bytes = encode_u48(sid)
+    if exptime and exptime > 0 then
+      self.has_expiring_entries = true
+      local ok, lerr, rev, nsid, nsb =
+        self:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot, prealloc_slot0)
+      if ok then
+        return nsid or sid, nsb or sid_bytes, nil, rev
+      end
+      if lerr ~= "reclaimed" then
+        return nil, nil, lerr or full_err_msg, false
+      end
+    else
+      local ok, lerr = self:ensure_no_expiry(sid, sid_bytes, max_slot)
+      if ok then
+        return sid, sid_bytes, nil, false
+      end
+      if lerr ~= "reclaimed" then
+        return nil, nil, lerr or full_err_msg, false
+      end
+    end
+  end
+
+  local function notify_full()
+    if self.on_full_callback then
+      pcall(self.on_full_callback, full_err_msg)
+    end
+    return full_err_msg
+  end
+
+  -- Unlocked fast-path checks before contending on v2_idx_lock
+  local now_pre = ngx.now and ngx.now() or 0
+  if max_series and max_series > 0 then
+    local cur_mcnt = dict:get(self.prefix .. "mcnt:" .. metric_name) or 0
+    if cur_mcnt >= max_series and not can_try_reclaim_expired(self, dict, now_pre) then
+      return nil, nil, "metric_max_series_exceeded"
+    end
+  end
+
+  if not bypass_watermark and is_below_watermark(self, dict) then
+    if not can_try_reclaim_expired(self, dict, now_pre) then
+      return nil, nil, notify_full()
+    end
+  end
+
+  local locked, lock_err = acquire_lock(self)
+  if not locked then
+    return nil, nil, "Failed to acquire series index lock: " .. tostring(lock_err)
+  end
+
+  sid = dict:get(dkey)
+  if sid then
+    local sid_bytes = encode_u48(sid)
+    if exptime and exptime > 0 then
+      self.has_expiring_entries = true
+      local ok, lerr, rev, nsid, nsb =
+        renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_slot, prealloc_slot0)
+      if ok then
+        release_lock(self)
+        return nsid or sid, nsb or sid_bytes, nil, rev
+      end
+      if lerr ~= "reclaimed" then
+        release_lock(self)
+        return nil, nil, lerr or full_err_msg, false
+      end
+      dict:delete(dkey)
+    else
+      local ok, lerr = ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
+      if ok then
+        release_lock(self)
+        return sid, sid_bytes, nil, false
+      end
+      if lerr ~= "reclaimed" then
+        release_lock(self)
+        return nil, nil, lerr or full_err_msg, false
+      end
+      dict:delete(dkey)
+    end
+  end
+
+  local did_reclaim = false
+  if max_series and max_series > 0 then
+    local cur_mcnt = dict:get(self.prefix .. "mcnt:" .. metric_name) or 0
+    if cur_mcnt >= max_series then
+      local now = ngx.now and ngx.now() or 0
+      if can_try_reclaim_expired(self, dict, now) then
+        reclaim_expired_batch_locked(self, 1024)
+        did_reclaim = true
+        cur_mcnt = dict:get(self.prefix .. "mcnt:" .. metric_name) or 0
+      end
+      if cur_mcnt >= max_series then
+        if did_reclaim then
+          arm_reclaim_cooldown(self, dict, now)
+        end
+        release_lock(self)
+        return nil, nil, "metric_max_series_exceeded"
+      end
+    end
+  end
+
+  if not bypass_watermark and is_below_watermark(self, dict) then
+    local now = ngx.now and ngx.now() or 0
+    if not did_reclaim and can_try_reclaim_expired(self, dict, now) then
+      reclaim_expired_batch_locked(self, 1024)
+    end
+    if is_below_watermark(self, dict) then
+      arm_reclaim_cooldown(self, dict, now)
+      release_lock(self)
+      return nil, nil, notify_full()
+    end
+  end
+
+  -- Allocate strictly monotonic 48-bit sid with bounded repair if next_sid was evicted
+  local new_sid, sid_err, f1 = alloc_monotonic_sid_locked(self)
+  if not new_sid and sid_err == "no memory" and not did_reclaim then
+    local now_oom = ngx.now and ngx.now() or 0
+    if can_try_reclaim_expired(self, dict, now_oom) then
+      did_reclaim = true
+      if reclaim_expired_batch_locked(self, 1024) > 0 then
+        new_sid, sid_err, f1 = alloc_monotonic_sid_locked(self)
+      else
+        arm_reclaim_cooldown(self, dict, now_oom)
+      end
+    end
+  end
+  if not new_sid then
+    if sid_err == "no memory" and did_reclaim then
+      arm_reclaim_cooldown(self, dict, ngx.now and ngx.now() or 0)
+    end
+    release_lock(self)
+    if sid_err == "max_repairs_exceeded" or sid_err == "no memory" then
+      return nil, nil, notify_full()
+    end
+    return nil, nil, sid_err
+  end
+
+  local sid_bytes = encode_u48(new_sid)
+  local has_exp = (exptime ~= nil and exptime > 0)
+  local safe_set = dict.safe_set or dict.set
+  local vkey0 = kp .. "V" .. sid_bytes .. SLOT_BYTES[0]
+  local do_prealloc = prealloc_slot0 and ((max_slot and max_slot > 0) or dict.safe_set ~= nil)
+  local pos, pos_from_max, f2, f3, f4, f5, f6, f7
+
+  local function try_commit_pos_and_keys()
+    pos = nil
+    pos_from_max = false
+    f2, f3, f4, f5, f6, f7 = nil, nil, nil, nil, nil, nil
+    local picked_free_top = nil
+    local free_top = dict:get(self.free_top_key) or 0
+    while free_top > 0 do
+      local fkey = kp .. "F" .. encode_u48(free_top)
+      local candidate = dict:get(fkey)
+      if candidate and dict:get(kp .. "P" .. encode_u48(candidate)) == nil then
+        pos = candidate
+        picked_free_top = free_top
+        break
+      end
+      dict:delete(fkey)
+      dict:set(self.free_top_key, free_top - 1)
+      free_top = free_top - 1
+    end
+
+    if not pos then
+      local pos_err
+      pos, pos_err, f2 = dict:incr(self.max_pos_key, 1, 0)
+      if not pos or pos_err then
+        return false, "Unexpected error allocating pos: " .. tostring(pos_err),
+          (pos_err == "no memory")
+      end
+      if pos <= self.known_max_pos then
+        pos = self.known_max_pos + 1
+        dict:set(self.max_pos_key, pos)
+      end
+      local pos_repairs = 0
+      while dict:get(kp .. "P" .. encode_u48(pos)) ~= nil do
+        pos_repairs = pos_repairs + 1
+        if pos_repairs >= MAX_COUNTER_REPAIRS then
+          return false, nil, true
+        end
+        pos, pos_err = dict:incr(self.max_pos_key, 1, pos)
+        if not pos or pos_err then
+          return false, "Unexpected error repairing pos: " .. tostring(pos_err),
+            (pos_err == "no memory")
+        end
+      end
+      pos_from_max = true
+    end
+
+    local pos_bytes = encode_u48(pos)
+    local sval = pack_srecord(pos_bytes, max_slot or 0, has_exp, metric_name, label_suffix)
+
+    local function rollback_pos()
+      if pos_from_max then
+        dict:incr(self.max_pos_key, -1, 0)
+      end
+    end
+
+    if do_prealloc then
+      local ok_v0, err_v0
+      ok_v0, err_v0, f7 = safe_set(dict, vkey0, 0)
+      if not ok_v0 then
+        rollback_pos()
+        return false, "Unexpected error preallocating value slot: " .. tostring(err_v0),
+          (err_v0 == "no memory")
+      end
+    end
+
+    if has_exp then
+      local ok_l, err_l
+      ok_l, err_l, f3 = safe_set(dict, kp .. "L" .. sid_bytes, 1, exptime)
+      if not ok_l then
+        if do_prealloc then
+          dict:delete(vkey0)
+        end
+        rollback_pos()
+        return false, "Unexpected error setting lease: " .. tostring(err_l),
+          (err_l == "no memory")
+      end
+      self.has_expiring_entries = true
+      safe_set(dict, self.has_exp_key, true)
+    end
+
+    local ok_s, err_s
+    ok_s, err_s, f4 = safe_set(dict, kp .. "S" .. sid_bytes, sval)
+    if not ok_s then
+      if do_prealloc then
+        dict:delete(vkey0)
+      end
+      if has_exp then
+        dict:delete(kp .. "L" .. sid_bytes)
+      end
+      rollback_pos()
+      return false, "Unexpected error setting series record: " .. tostring(err_s),
+        (err_s == "no memory")
+    end
+
+    local ok_d, err_d
+    ok_d, err_d, f5 = safe_set(dict, dkey, new_sid)
+    if not ok_d then
+      if do_prealloc then
+        dict:delete(vkey0)
+      end
+      dict:delete(kp .. "S" .. sid_bytes)
+      if has_exp then
+        dict:delete(kp .. "L" .. sid_bytes)
+      end
+      rollback_pos()
+      return false, "Unexpected error setting series lookup: " .. tostring(err_d),
+        (err_d == "no memory")
+    end
+
+    if picked_free_top then
+      dict:delete(kp .. "F" .. encode_u48(picked_free_top))
+      dict:set(self.free_top_key, picked_free_top - 1)
+    end
+
+    local ok_p, err_p
+    ok_p, err_p, f6 = safe_set(dict, kp .. "P" .. pos_bytes, new_sid)
+    if not ok_p then
+      if do_prealloc then
+        dict:delete(vkey0)
+      end
+      dict:delete(dkey)
+      dict:delete(kp .. "S" .. sid_bytes)
+      if has_exp then
+        dict:delete(kp .. "L" .. sid_bytes)
+      end
+      if picked_free_top then
+        local top, terr = dict:incr(self.free_top_key, 1, 0)
+        if top and not terr then
+          if not safe_set(dict, kp .. "F" .. encode_u48(top), pos) then
+            dict:incr(self.free_top_key, -1, 0)
+          end
+        end
+      else
+        rollback_pos()
+      end
+      return false, "Unexpected error setting series position: " .. tostring(err_p),
+        (err_p == "no memory")
+    end
+
+    return true, nil, false
+  end
+
+  local committed, commit_err, is_oom = try_commit_pos_and_keys()
+  if not committed and is_oom and not did_reclaim then
+    local now_oom = ngx.now and ngx.now() or 0
+    if can_try_reclaim_expired(self, dict, now_oom) then
+      did_reclaim = true
+      if reclaim_expired_batch_locked(self, 1024) > 0 then
+        committed, commit_err, is_oom = try_commit_pos_and_keys()
+      else
+        arm_reclaim_cooldown(self, dict, now_oom)
+      end
+    end
+  end
+  if not committed then
+    if is_oom and did_reclaim then
+      arm_reclaim_cooldown(self, dict, ngx.now and ngx.now() or 0)
+    end
+    release_lock(self)
+    if is_oom then
+      return nil, nil, notify_full()
+    end
+    return nil, nil, commit_err
+  end
+
+  if pos_from_max and pos > self.known_max_pos then
+    self.known_max_pos = pos
+  end
+  dict:incr(self.active_cnt_key, 1, 0)
+  dict:incr(self.prefix .. "mcnt:" .. metric_name, 1, 0)
+
+  release_lock(self)
+
+  if f1 or f2 or f3 or f4 or f5 or f6 or f7 then
+    local full_err = full_err_msg
+      .. "; key index: add series: " .. metric_name .. label_suffix
+    if self.on_full_callback then
+      pcall(self.on_full_callback, full_err)
+    end
+    return new_sid, sid_bytes, full_err, false
+  end
+
+  return new_sid, sid_bytes, nil, false
+end
+
+local function split_full_key(full_key)
+  local brace = string_find(full_key, "{", 1, true)
+  if brace then
+    return string_sub(full_key, 1, brace - 1), string_sub(full_key, brace)
+  end
+  return full_key, ""
+end
+
+-- Unified registration entry point supporting both v2 structured specs and
+-- v1 KeyIndex:add(key_or_keys, err_msg_lru_eviction, exptime) callers/hooks.
+function SeriesStore:add(key_or_spec, err_msg_lru_eviction, exptime)
+  local exp_err
+  exptime, exp_err = normalize_exptime(exptime)
+  if exp_err then
+    return exp_err
+  end
+  if type(key_or_spec) == "table" and key_or_spec.metric_name ~= nil then
+    local sid, sid_bytes, err, revived = register_series_internal(
+      self,
+      key_or_spec.metric_name,
+      key_or_spec.label_suffix or "",
+      key_or_spec.max_slot or 0,
+      exptime,
+      err_msg_lru_eviction,
+      key_or_spec.max_series,
+      key_or_spec.prealloc_slot0 ~= false,
+      key_or_spec.bypass_watermark == true
+    )
+    key_or_spec.sid = sid
+    key_or_spec.sid_bytes = sid_bytes
+    key_or_spec.revived = revived
+    return err
+  end
+
+  local keys = type(key_or_spec) == "table" and key_or_spec or { key_or_spec }
+  local last_err
+  for _, full_key in ipairs(keys) do
+    local mname, lsuf = split_full_key(full_key)
+    local _, _, err = register_series_internal(
+      self, mname, lsuf, 0, exptime, err_msg_lru_eviction, nil, false)
+    if err then
+      last_err = err
+    end
+  end
+  return last_err
+end
+
+function SeriesStore:get_or_create(metric_name, label_suffix, max_slot, exptime,
+                                   err_msg_lru_eviction, max_series, prealloc_slot0,
+                                   bypass_watermark)
+  local sid, sid_bytes, lerr, revived =
+    self:lookup_sid(metric_name, label_suffix, max_slot, exptime, prealloc_slot0)
+  if lerr then
+    if lerr == "no memory" or lerr == "lru eviction" then
+      local full_err = err_msg_lru_eviction or "lru eviction"
+      if self.on_full_callback then
+        pcall(self.on_full_callback, full_err)
+      end
+      return nil, nil, full_err, false
+    end
+    return nil, nil, lerr, false
+  end
+  if sid then
+    return sid, sid_bytes, nil, revived
+  end
+  local spec = {
+    metric_name = metric_name,
+    label_suffix = label_suffix,
+    max_slot = max_slot,
+    max_series = max_series,
+    prealloc_slot0 = prealloc_slot0,
+    bypass_watermark = bypass_watermark,
+  }
+  local err = self:add(spec, err_msg_lru_eviction, exptime)
+  return spec.sid, spec.sid_bytes, err, spec.revived
+end
+
+function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_eviction,
+                                   silent_if_missing)
+  local dict = self.dict
+  local kp = self.kp
+  local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
+  if #metric_name > MAX_SHDICT_KEY_LEN or #dkey > MAX_SHDICT_KEY_LEN then
+    return "Series key exceeds maximum 65535-byte shared_dict key length"
+  end
+
+  local to_delete = {}
+  local seen = {}
+  local dsid = dict:get(dkey)
+  if dsid then
+    seen[dsid] = true
+    to_delete[1] = dsid
+  end
+
+  local max_pos = self:get_max_pos()
+  local can_yield = ngx.get_phase and can_yield_phases[ngx.get_phase()]
+  for pos = 1, max_pos do
+    if can_yield and pos % 200 == 0 then
       ngx.sleep(0)
-      -- do not hold up a reload: what is left is gone with the worker anyway
-      if ngx.worker.exiting() then
+    end
+    local psid = dict:get(kp .. "P" .. encode_u48(pos))
+    if psid and not seen[psid] then
+      local sval = dict:get(kp .. "S" .. encode_u48(psid))
+      if sval then
+        local _, _, _, mname, lsuf = unpack_srecord(sval)
+        if mname == metric_name and lsuf == label_suffix then
+          seen[psid] = true
+          to_delete[#to_delete + 1] = psid
+        end
+      end
+    end
+  end
+
+  if #to_delete == 0 then
+    if not silent_if_missing then
+      ngx.log(ngx.ERR, "Trying to remove non-existent key: ", metric_name, label_suffix)
+    end
+    return nil
+  end
+
+  local locked, lock_err = acquire_lock(self)
+  if not locked then
+    return lock_err or err_msg_lru_eviction or "lock timeout"
+  end
+
+  local cur_dsid = dict:get(dkey)
+  if cur_dsid and not seen[cur_dsid] then
+    to_delete[#to_delete + 1] = cur_dsid
+  end
+  for i = 1, #to_delete do
+    local sid = to_delete[i]
+    local sid_bytes = encode_u48(sid)
+    local sval = dict:get(kp .. "S" .. sid_bytes)
+    if sval then
+      local _, _, _, mname, lsuf = unpack_srecord(sval)
+      if mname == metric_name and lsuf == label_suffix then
+        delete_series_locked(self, sid, sid_bytes, sval)
+      end
+    elseif dict:get(dkey) == sid then
+      dict:delete(dkey)
+    end
+  end
+
+  local _, verr, forcible = bump_del_ver(self)
+  release_lock(self)
+  if verr or forcible then
+    return verr or err_msg_lru_eviction or "lru eviction"
+  end
+  return nil
+end
+
+function SeriesStore:remove(full_key, err_msg_lru_eviction)
+  if type(full_key) ~= "string" then
+    ngx.log(ngx.ERR, "Trying to remove non-existent key: ", tostring(full_key))
+    return nil
+  end
+  local mname, lsuf = split_full_key(full_key)
+  return self:remove_series(mname, lsuf, err_msg_lru_eviction, false)
+end
+
+function SeriesStore:remove_metric(metric_name, max_sid)
+  local dict = self.dict
+  local kp = self.kp
+  local max_pos = self:get_max_pos()
+  if max_pos <= 0 then
+    return nil
+  end
+
+  local can_yield = ngx.get_phase and can_yield_phases[ngx.get_phase()]
+  local to_delete = {}
+  for pos = 1, max_pos do
+    if can_yield and pos % 200 == 0 then
+      ngx.sleep(0)
+    end
+    local sid = dict:get(kp .. "P" .. encode_u48(pos))
+    if sid and (not max_sid or sid <= max_sid) then
+      local sid_bytes = encode_u48(sid)
+      local sval = dict:get(kp .. "S" .. sid_bytes)
+      if sval then
+        local _, _, _, mname = unpack_srecord(sval)
+        if mname == metric_name then
+          to_delete[#to_delete + 1] = sid
+        end
+      end
+    end
+  end
+
+  local total = #to_delete
+  if total == 0 then
+    return nil
+  end
+
+  local batch_size = 32
+  for start_i = 1, total, batch_size do
+    local locked, lock_err = acquire_lock(self)
+    if not locked then
+      return lock_err or "lock timeout"
+    end
+    local end_i = math_min(start_i + batch_size - 1, total)
+    for idx = start_i, end_i do
+      local sid = to_delete[idx]
+      local sid_bytes = encode_u48(sid)
+      local sval = dict:get(kp .. "S" .. sid_bytes)
+      if sval then
+        local _, _, _, mname = unpack_srecord(sval)
+        if mname == metric_name then
+          delete_series_locked(self, sid, sid_bytes, sval)
+        end
+      end
+    end
+    bump_del_ver(self)
+    release_lock(self)
+    if can_yield and end_i < total then
+      ngx.sleep(0)
+    end
+  end
+  return nil
+end
+
+function SeriesStore:list()
+  local dict = self.dict
+  local kp = self.kp
+  local max_pos = self:get_max_pos()
+  local out = {}
+  local seen = {}
+  local seen_keys = {}
+  local n = 0
+  for pos = 1, max_pos do
+    local sid = dict:get(kp .. "P" .. encode_u48(pos))
+    if sid and not seen[sid] then
+      seen[sid] = true
+      local sid_bytes = encode_u48(sid)
+      local sval = dict:get(kp .. "S" .. sid_bytes)
+      if sval then
+        local _, _, has_exp, mname, lsuf = unpack_srecord(sval)
+        if not has_exp or dict:get(kp .. "L" .. sid_bytes) ~= nil then
+          local full_key = mname .. lsuf
+          if not seen_keys[full_key] then
+            seen_keys[full_key] = true
+            n = n + 1
+            out[n] = full_key
+          end
+        end
+      end
+    end
+  end
+  return out
+end
+
+function SeriesStore:sync()
+  return self:get_max_pos()
+end
+
+local function scan_and_reclaim_expired(self)
+  local dict = self.dict
+  local kp = self.kp
+  local max_pos = self:get_max_pos()
+
+  for pos = 1, max_pos do
+    if pos > 1 and (pos - 1) % REMOVE_EXPIRED_KEYS_YIELD_EVERY == 0 then
+      ngx.sleep(0)
+      if ngx.worker.exiting and ngx.worker.exiting() then
         return
       end
-      now = ngx.now()
     end
 
-    -- re-read: while this round yielded the slot may have been renewed, or
-    -- dropped by add()
-    local deadline = self.expire_keys[i]
-    if deadline and deadline <= now then
-      -- Keep expired nodes until reclamation: expire() can renew them in place.
-      local ttl, err = self.dict:ttl(self.key_prefix .. i)
-      if ttl and ttl > 0 then
-        self.expire_keys[i] = now + ttl
-      elseif slot_gone(self, i, err) then
-        self:forget_slot(i)
+    local sid = dict:get(kp .. "P" .. encode_u48(pos))
+    if sid then
+      local sid_bytes = encode_u48(sid)
+      local sval = dict:get(kp .. "S" .. sid_bytes)
+      if sval then
+        local _, _, has_exp = unpack_srecord(sval)
+        if has_exp and dict:get(kp .. "L" .. sid_bytes) == nil then
+          local locked = acquire_lock(self)
+          if locked then
+            local sval2 = dict:get(kp .. "S" .. sid_bytes)
+            if sval2 and string_byte(sval2, 8) == 1
+                and dict:get(kp .. "L" .. sid_bytes) == nil then
+              if delete_series_locked(self, sid, sid_bytes, sval2) then
+                bump_del_ver(self)
+              end
+            end
+            release_lock(self)
+          end
+        end
       end
     end
   end
 end
 
--- check and remove expired keys
-function KeyIndex:remove_expired_keys()
-  -- A round yields, so the timer can fire again before the previous run
-  -- finished (ngx.timer.every does not wait for it). Two rounds would only ask
-  -- the dict about the same slots twice, so the second one steps aside.
+function SeriesStore:remove_expired_keys()
   if self.removing then
     return
   end
 
+  local dict = self.dict
+  if not self.has_expiring_entries then
+    if not dict:get(self.has_exp_key) then
+      return
+    end
+    self.has_expiring_entries = true
+  elseif not dict:get(self.has_exp_key) then
+    local set_fn = dict.safe_set or dict.set
+    set_fn(dict, self.has_exp_key, true)
+  end
+
   self.removing = true
-  -- pcall so that a throwing ngx.sleep -- a caller reaching this from a phase
-  -- that does not allow yielding -- cannot leave the guard set and stop the
-  -- local scan for the life of the worker.
-  local ok, err = pcall(remove_expired_slots, self)
+  local ok, err = pcall(scan_and_reclaim_expired, self)
   self.removing = false
 
   if not ok then
     ngx.log(ngx.ERR, "failed to remove expired keys: ", tostring(err))
   end
 
-  -- The loop above only drops worker-local references. The expired shared-dict
-  -- entries themselves (both the __ngx_prom__key_N index slots and the metric
-  -- value keys, which live in the same dict) are only *logically* dead: every
-  -- dict API treats them as missing, but their slab pages stay allocated. The
-  -- passive per-write expiry scan cannot reclaim them either, because it stops
-  -- at the first non-expired entry at the LRU tail, and a permanent entry (the
-  -- error metric, or any metric registered without an exptime) inevitably ends
-  -- up sitting there. Without this call the dict grows without bound under
-  -- label churn: index slots are never reused, so free_space steps down on
-  -- every new series and never recovers (apache/apisix#13658).
-  --
-  -- flush_expired() walks the whole dict under its lock, and one call reclaims
-  -- for every worker, so two reclamations are at least an interval apart: the
-  -- first process to finish its local cleanup after the marker has expired
-  -- runs it. The marker is never deleted. A round that finds it still set
-  -- skips the reclamation, which delays it until a later round.
-  --
-  -- A worker that has never seen an entry with an exptime has nothing to
-  -- reclaim, and must not take the interval from one that has. The flag is
-  -- never cleared: forgetting the last expiring slot does not mean its metric
-  -- values are gone, as counters renew them up to sync_interval later.
-  if not self.auto_flush_expired or not self.has_expiring_entries
-      or ngx.worker.exiting() then
+  if not self.auto_flush_expired or not dict.flush_expired
+      or (ngx.worker.exiting and ngx.worker.exiting()) then
     return
   end
-  -- safe_add: add() would force-evict a live entry to store the marker. A dict
-  -- too full to hold it is the one that most needs reclaiming, so flush anyway.
-  local added, add_err = self.dict:safe_add(self.flush_marker, true,
-                                            self.flush_marker_ttl)
-  if added or add_err == "no memory" then
-    self.dict:flush_expired()
-  end
-end
 
--- Tokens for the generation key (see advance_key_count()), unique per
--- process: a respawned worker keeps its id, but not its pid.
-local tokens = 0
-local function new_token()
-  tokens = tokens + 1
-  local process = ngx.worker.pid and ngx.worker.pid() or ngx.worker.id()
-  return ngx.now() .. ":" .. tostring(process) .. ":" .. tokens
-end
-
--- Loads new keys that might have been added by other workers since last sync.
-function KeyIndex:sync()
-  -- The token is read before key_count: a re-creation in between leaves the
-  -- old token recorded, so the next sync still sees it change. The other way
-  -- round, an old key_count paired with the new token hides the re-creation.
-  local generation = self.dict:get(self.generation)
-  local delete_count = self.dict:get(self.delete_count) or 0
-  local N = self.dict:get(self.key_count) or 0
-  if self.deleted ~= delete_count or generation == nil
-     or generation ~= self.synced_generation or N < self.last then
-    -- Some other worker deleted something, or key_count was re-created (see
-    -- advance_key_count()), lets do a full sync. A missing token may have
-    -- hidden a re-creation, so publish a new one and read key_count again
-    -- after it: a re-creation after the publish replaces the token, one
-    -- before it shows in the new count. If that fails, the next sync is a
-    -- full one too.
-    if generation == nil then
-      generation = new_token()
-      local ok, err, forcible = self.dict:add(self.generation, generation)
-      if ok then
-        N = self.dict:get(self.key_count) or 0
-      else
-        generation = nil
-      end
-      if err and err ~= "exists" or forcible then
-        ngx.log(ngx.ERR, "key index: publishing the key_count token: ",
-                tostring(err), ", forcible: ", tostring(forcible))
-      end
-    end
-    self:sync_range(0, N)
-    self.deleted = delete_count
-    self.synced_generation = generation
-  elseif N ~= self.last then
-    -- Sync only new keys, if there are any.
-    self:sync_range(self.last, N)
-  end
-  return N
-end
-
--- Iterates keys from first to last, adds new items and removes deleted items.
-function KeyIndex:sync_range(first, last)
-  for i = first, last do
-    -- A writer can revive an expired node without advancing key_count.
-    local key = self.dict:get_stale(self.key_prefix .. i)
-    if key then
-      self:remember_slot(i, key)
-      if not self.expire_keys[i] then
-        local ttl, err = self.dict:ttl(self.key_prefix .. i)
-        if ttl then
-          if ttl ~= 0 then
-            self.expire_keys[i] = ngx.now() + ttl
-            self.has_expiring_entries = true
-          end
-        elseif slot_gone(self, i, err) then
-          self:forget_slot(i)
-        else
-          -- Kept at the ttl() sentinel; check it again on the next round.
-          self.expire_keys[i] = ngx.now()
-          self.has_expiring_entries = true
-        end
-      end
-    elseif self.keys[i] then
-      self:forget_slot(i)
-    end
-  end
-  self.last = last
-end
-
-
--- Allocate a reverse set only when concurrent registrations create aliases.
-function KeyIndex:remember_slot(i, key)
-  if self.keys[i] == key then
-    return
-  end
-  if self.keys[i] then
-    self:forget_slot(i)
-  end
-  local previous = self.index[key]
-  if previous then
-    local aliases = self.aliases[key] or {[previous] = true}
-    aliases[i] = true
-    self.aliases[key] = aliases
-  end
-  self.keys[i] = key
-  self.index[key] = i
-end
-
--- Keep another alias discoverable without scanning the entire local index.
-function KeyIndex:forget_slot(i)
-  local key = self.keys[i]
-  if key then
-    local aliases = self.aliases[key]
-    if aliases then
-      aliases[i] = nil
-      local remaining = next(aliases)
-      if self.index[key] == i then
-        self.index[key] = remaining
-      end
-      if not remaining or next(aliases, remaining) == nil then
-        self.aliases[key] = nil
-      end
-    elseif self.index[key] == i then
-      self.index[key] = nil
-    end
-  end
-  self.keys[i] = nil
-  self.expire_keys[i] = nil
-end
-
--- Returns array of all keys.
-function KeyIndex:list()
-  self:sync()
-  local copy = {}
-  local i = 1
-  -- Emit one slot per name, including retained expired nodes. metric_data()
-  -- filters missing values. Iterating local slots avoids scanning the entire
-  -- monotonically growing key_count range on every scrape.
-  for idx, key in pairs(self.keys) do
-    if self.index[key] == idx then
-      copy[i] = key
-      i = i + 1
-    end
-  end
-  return copy
-end
-
--- key_count is an ordinary dict node: when it is evicted, the next
--- registration re-creates it at 1 and the numbers below every worker's
--- self.last are handed out again, where incremental syncs never look. No
--- observer can be relied on to notice -- renewals do not sync, and by a
--- reader's next sync the count may be past its self.last again -- so the
--- writer that re-creates it tells every worker to do a full sync. Only incr()
--- with an init creates it, and that is the one call that returns 1. The very
--- first registration looks the same and costs one full sync of a single slot.
---
--- The signal is a token rather than a counter: should it be evicted too, a
--- re-created counter could land on the very value a worker last saw.
-local function advance_key_count(self)
-  local n, err, forcible = self.dict:incr(self.key_count, 1, 0)
-  if n == 1 then
-    local ok, set_err, set_forcible = self.dict:set(self.generation,
-                                                    new_token())
-    if not ok then
-      ngx.log(ngx.ERR, "failed to broadcast a re-created key_count: ",
-              set_err)
-      -- the old token would hide the re-creation, a missing one cannot
-      self.dict:delete(self.generation)
-    end
-    forcible = forcible or set_forcible
-  end
-  return n, err, forcible
-end
-
--- Atomically adds one or more keys to the index.
---
--- Args:
--- key_or_keys: Single string or a list of strings containing keys to add.
---
--- Returns:
--- nil on success, string with error message otherwise
-function KeyIndex:add(key_or_keys, err_msg_lru_eviction, exptime)
-  local keys = key_or_keys
-  if type(key_or_keys) == "string" then
-    keys = { key_or_keys }
-  end
-
-  -- when the slot's expiry is renewed or set below, remember when it lands, so
-  -- that remove_expired_keys() does not have to ask the dict about it
-  local now = exptime and exptime > 0 and ngx.now()
-  if now then
-    self.has_expiring_entries = true
-  end
-
-  for _, key in pairs(keys) do
-    local retried = false
-    local repairs = 0
-    local repair_forcible = false
-
-    -- The common case by far: this key has a slot and the slot still holds it,
-    -- so only its ttl has to be pushed out. Reading the slot costs one dict
-    -- read where sync() costs two, and none of the shared counters are touched
-    -- -- so nothing another worker does can turn this into a full sync.
-    local mine = self.index[key]
-    if mine and exptime and self.dict:get(self.key_prefix .. mine) == key then
-      local ok, err = self.dict:expire(self.key_prefix .. mine, exptime)
-      if ok then
-        if now then
-          self.expire_keys[mine] = now + exptime
-        end
-        goto renewed
-      end
-      if err ~= "not found" then
-        ngx.log(ngx.ERR, "failed to renew expire for key '", key, "': ",
-                tostring(err))
-        goto renewed
-      end
-    end
-
-    while true do
-      local N = self:sync()
-      if self.index[key] ~= nil then
-        -- key already exists, if has exptime, set expire
-        local expired = false
-        if exptime then
-          local ok, err = self.dict:expire(self.key_prefix .. self.index[key], exptime)
-          if ok and now then
-            self.expire_keys[self.index[key]] = now + exptime
-          end
-          if not ok then
-            if err == "not found" then
-              -- The node is gone, so this number is no longer ours to renew.
-              -- The key takes a fresh slot below, which is above every worker's
-              -- self.last and is therefore picked up by their incremental sync
-              -- -- nothing has to be broadcast, unless key_count was lost,
-              -- which advance_key_count() broadcasts. Bumping
-              -- delete_count here, as this used to, sent every worker through
-              -- a full sync of key_count slots on its request path, and made
-              -- each of them forget every slot that was merely past its ttl,
-              -- so those metrics took new numbers too (apache/apisix#13658).
-              self:forget_slot(self.index[key])
-              expired = true
-            else
-              -- Unexpected expire error: the slot may still be live, so leave it
-              -- as-is rather than re-adding it, which would create a duplicate.
-              ngx.log(ngx.ERR, "failed to renew expire for key '", key, "': ",
-                      tostring(err))
-            end
-          end
-        end
-        if not expired then
-          if repair_forcible then
-            -- the key was adopted from an occupied slot after repair
-            -- increments that forcibly displaced other entries; report the
-            -- eviction just like the new-slot success path does.
-            return (err_msg_lru_eviction .. "; key index: adopted key after " ..
-              "key_count repair: idx=" .. self.key_prefix .. self.index[key] ..
-              ", key=" .. key)
-          end
-          break
-        end
-      end
-      N = N+1
-      local ok, err, forcible = self.dict:add(self.key_prefix .. N, key, exptime)
-      if ok then
-        local _, _, forcible2 = advance_key_count(self)
-        self:remember_slot(N, key)
-        if now then
-          self.expire_keys[N] = now + exptime
-        end
-        if forcible or forcible2 or repair_forcible then
-          return (err_msg_lru_eviction .. "; key index: add key: idx=" ..
-                  self.key_prefix .. N .. ", key=" .. key)
-        end
-        break
-      elseif err ~= "exists" then
-        return "Unexpected error adding a key: " .. err
-      end
-
-      -- "exists": slot N is already occupied although key_count reported N-1.
-      -- Once per key this can be a benign race with another worker that has
-      -- created slot N but not incremented key_count yet, so retry and let
-      -- sync() pick the new slot up. If it repeats, key_count has fallen
-      -- behind the occupied slots: it is an ordinary shared-dict node, so on
-      -- a full dict it can be LRU-evicted (it is only refreshed when new keys
-      -- are registered, so it goes cold under steady traffic) and incr() then
-      -- re-creates it at 1, far below the surviving slots. Retrying the same
-      -- slot forever would spin the worker at 100% CPU with the shared-dict
-      -- lock held hot (apache/apisix#12275). Advance the counter past the
-      -- occupied slot instead: the next sync() adopts that slot's occupant
-      -- and progress resumes.
-      if retried then
-        local _, incr_err, forcible3 = advance_key_count(self)
-        if incr_err then
-          -- hard failure (e.g. "no memory"): give up immediately, mirroring
-          -- the add() error path above, instead of burning the repair budget
-          -- on retries that cannot succeed.
-          return "Unexpected error advancing key_count: " .. incr_err
-        end
-        if forcible3 then
-          -- re-creating an evicted key_count displaced another entry; surface
-          -- it through the LRU-eviction warning on the success path, like
-          -- forcible/forcible2.
-          repair_forcible = true
-        end
-        -- The cap counts attempts, not successes: it exists to guarantee the
-        -- loop terminates.
-        repairs = repairs + 1
-        if repairs >= MAX_KEY_COUNT_REPAIRS then
-          return (err_msg_lru_eviction .. "; key index: key_count fell " ..
-            "behind occupied slots; advanced it by " .. repairs ..
-            " without finding a free slot, dropping key: " .. key)
-        end
-      end
-      retried = true
-    end
-    ::renewed::
-  end
-end
-
--- Removes a key based on its value.
---
--- Args:
--- key: String value of the key, must exists in this index.
-function KeyIndex:remove(key, err_msg_lru_eviction)
-  local i = self.index[key]
-  if i then
-    repeat
-      self:forget_slot(i)
-      local slot = self.key_prefix .. i
-      -- Eviction and a counter reset may have reassigned an old alias.
-      if self.dict:get_stale(slot) == key then
-        self.dict:set(slot, nil)
-      end
-      i = self.index[key]
-    until not i
-    self.deleted = self.deleted + 1
-
-    -- increment delete_count to signalize other workers that they should do a full sync
-    local _, err, forcible = self.dict:incr(self.delete_count, 1, 0)
-    if err or forcible then
-      return err or err_msg_lru_eviction
+  if dict.safe_add then
+    local added, add_err = dict:safe_add(self.flush_marker, true, self.flush_marker_ttl)
+    if added or add_err == "no memory" then
+      dict:flush_expired()
     end
   else
-    ngx.log(ngx.ERR, "Trying to remove non-existent key: ", key)
+    dict:flush_expired()
   end
 end
 
-return KeyIndex
+function SeriesStore:stats()
+  local dict = self.dict
+  return {
+    active_series = dict:get(self.active_cnt_key) or 0,
+    max_pos = self:get_max_pos(),
+    free_positions = dict:get(self.free_top_key) or 0,
+    next_sid = dict:get(self.next_sid_key) or 0,
+    capacity_bytes = dict.capacity and dict:capacity() or nil,
+    free_bytes = dict.free_space and dict:free_space() or nil,
+  }
+end
+
+return SeriesStore

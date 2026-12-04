@@ -112,27 +112,26 @@ func checkBucketBoundaries(mfs map[string]*dto.MetricFamily, metric string) erro
 func main() {
 	flag.Parse()
 
-	indexClient := &http.Client{Timeout: 10 * time.Second}
-	indexResp, err := indexClient.Get("http://localhost:18001/test_index")
-	if err != nil {
-		log.Fatalf("Key index regression test failed: %v", err)
+	indexClient := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
 	}
-	if err := indexResp.Body.Close(); err != nil {
-		log.Fatalf("Could not close the key index regression response: %v", err)
-	}
-	if indexResp.StatusCode != http.StatusOK {
-		log.Fatalf("Key index regression test returned HTTP %d", indexResp.StatusCode)
-	}
-
-	cleanupResp, err := indexClient.Get("http://localhost:18001/test_cleanup")
-	if err != nil {
-		log.Fatalf("Cleanup regression test failed: %v", err)
-	}
-	if err := cleanupResp.Body.Close(); err != nil {
-		log.Fatalf("Could not close the cleanup regression response: %v", err)
-	}
-	if cleanupResp.StatusCode != http.StatusOK {
-		log.Fatalf("Cleanup regression test returned HTTP %d", cleanupResp.StatusCode)
+	for _, endpoint := range []string{"/test_index", "/test_cleanup"} {
+		resp, err := indexClient.Get("http://localhost:18001" + endpoint)
+		if err != nil {
+			log.Fatalf("Regression test %s failed: %v", endpoint, err)
+		}
+		body, readErr := ioutil.ReadAll(resp.Body)
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			log.Fatalf("Could not close %s response: %v", endpoint, closeErr)
+		}
+		if readErr != nil {
+			log.Fatalf("Could not read %s response: %v", endpoint, readErr)
+		}
+		if resp.StatusCode != http.StatusOK || string(body) != "ok\n" {
+			log.Fatalf("Regression test %s returned HTTP %d body %q; want 200 \"ok\\n\"",
+				endpoint, resp.StatusCode, string(body))
+		}
 	}
 
 	// Use a custom http client with a lower idle connection timeout and a request timeout.

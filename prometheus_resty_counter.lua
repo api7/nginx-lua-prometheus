@@ -2,8 +2,14 @@ local ngx_shared = ngx.shared
 local pairs = pairs
 local ngx = ngx
 local error = error
+local pcall = pcall
 local setmetatable = setmetatable
 local tonumber = tonumber
+local math_floor = math.floor
+local math_huge = math.huge
+local string_byte = string.byte
+local string_char = string.char
+local string_sub = string.sub
 
 local clear_tab
 do
@@ -18,24 +24,171 @@ do
   end
 end
 
+-- Pre-computed 1-byte strings for slot indices 0..255 to avoid allocations.
+local SLOT_BYTES = {}
+for i = 0, 255 do
+  SLOT_BYTES[i] = string_char(i)
+end
+
+local function encode_u48(n)
+  local b6 = n % 256
+  n = math_floor((n - b6) / 256)
+  local b5 = n % 256
+  n = math_floor((n - b5) / 256)
+  local b4 = n % 256
+  n = math_floor((n - b4) / 256)
+  local b3 = n % 256
+  n = math_floor((n - b3) / 256)
+  local b2 = n % 256
+  local b1 = math_floor((n - b2) / 256) % 256
+  return string_char(b1, b2, b3, b4, b5, b6)
+end
+
 local _M = {
-  _VERSION = '0.2.1'
+  _VERSION = "2.0.0",
+  encode_u48 = encode_u48,
+  SLOT_BYTES = SLOT_BYTES,
 }
 local mt = { __index = _M }
 
--- local cache of counters increments
-local increments = {}
--- boolean flags of per worker sync timers
+-- Worker-local state keyed by shdict_name
+local state_by_dict = {}
 local timer_started = {}
 
-local id
+local alive_sids = {}
+
+local function cache_sid_bytes(st, sid, sb)
+  local cache = st.sid_bytes_cache
+  local existing = cache[sid]
+  if existing then
+    return existing
+  end
+  sb = sb or encode_u48(sid)
+  cache[sid] = sb
+  st.sid_cache_count = st.sid_cache_count + 1
+  return sb
+end
+
+local function safe_incr_slot(dict, key, step, safe_write)
+  if not safe_write or not dict.safe_add then
+    return dict:incr(key, step, 0)
+  end
+  local newval, err, forcible = dict:incr(key, step)
+  if newval then
+    return newval, nil, forcible
+  end
+  if err ~= "not found" then
+    return nil, err, false
+  end
+  local aok, aerr, aforcible = dict:safe_add(key, step)
+  if aok then
+    return step, nil, aforcible
+  end
+  if aerr == "exists" then
+    local v2, err2, f2 = dict:incr(key, step)
+    return v2, err2, f2
+  end
+  return nil, aerr, false
+end
 
 local function sync(_, self)
-  local err, _, forcible
+  local dict = self.dict
+  local st = self.state
+  local kp = st.kp or "\255"
+  local safe_write = st.safe_write
   local ok = true
-  for k, value in pairs(self.increments) do
-    local v = value.v
-    _, err, forcible = self.dict:incr(k, v, 0)
+  local err, forcible
+
+  -- Keep shared control counters warm in the shdict LRU queue
+  local cp = st.ctl_prefix
+  dict:get(cp .. "schema_ver")
+  dict:get(cp .. "v2_next_sid")
+  dict:get(cp .. "v2_max_pos")
+  dict:get(cp .. "v2_free_top")
+  dict:get(cp .. "v2_has_expiring")
+  dict:get(cp .. "v2_del_ver")
+  dict:get(cp .. "v2_reclaim_cur")
+
+  clear_tab(alive_sids)
+
+  -- 1. Extend live series leases in place. Note: expired series revival and
+  --    slot clearing happen synchronously in resolve_series BEFORE buffering
+  --    new increments, so sync() never wipes slots of an active batch.
+  local leases = self.leases
+  for sid, exptime in pairs(leases) do
+    local sb = cache_sid_bytes(st, sid, nil)
+    local alive = false
+    local sval = dict:get(kp .. "S" .. sb)
+    if sval ~= nil then
+      if string_byte(sval, 8) ~= 1 then
+        alive = true
+      elseif dict:get(kp .. "L" .. sb) ~= nil then
+        local eok, eerr = dict:expire(kp .. "L" .. sb, exptime)
+        if eok then
+          alive = true
+        elseif eerr ~= "not found" then
+          ngx.log(ngx.ERR, "error renewing lease in shdict: ", eerr)
+          ok = false
+        end
+      end
+    end
+    alive_sids[sid] = alive
+  end
+  clear_tab(leases)
+
+  -- 2. Flush packed integer-keyed slot increments (zero table alloc per window).
+  local slot_incs = self.slot_increments
+  for packed, step in pairs(slot_incs) do
+    local slot = packed % 256
+    local sid = math_floor((packed - slot) / 256)
+    local sb = cache_sid_bytes(st, sid, nil)
+    local alive = alive_sids[sid]
+    if alive == nil then
+      local sval = dict:get(kp .. "S" .. sb)
+      if sval == nil then
+        alive = false
+      elseif string_byte(sval, 8) == 1 then
+        alive = dict:get(kp .. "L" .. sb) ~= nil
+      else
+        alive = true
+      end
+      alive_sids[sid] = alive
+    end
+    if alive then
+      local vkey = kp .. "V" .. sb .. SLOT_BYTES[slot]
+      _, err, forcible = safe_incr_slot(dict, vkey, step, safe_write)
+      if dict:get(kp .. "S" .. sb) == nil then
+        dict:delete(vkey)
+        alive_sids[sid] = false
+      else
+        if forcible then
+          ngx.log(ngx.ERR, "increasing slot counter in shdict: lru eviction: sid=", sid)
+          ok = false
+        end
+        if err then
+          ngx.log(ngx.ERR, "error increasing slot counter in shdict: sid=", sid,
+            ", err: ", err)
+          ok = false
+        end
+      end
+    end
+  end
+  clear_tab(slot_incs)
+  clear_tab(alive_sids)
+
+  if st.sid_cache_count > 32768 then
+    clear_tab(st.sid_bytes_cache)
+    st.sid_cache_count = 0
+  end
+
+  -- 3. Backward-compatible raw string-keyed increments.
+  local str_incs = self.increments
+  for k, value in pairs(str_incs) do
+    if k == self.error_metric_name or (st.error_metrics and st.error_metrics[k]) then
+      _, err, forcible = dict:incr(k, value.v, 0)
+    else
+      _, err, forcible = safe_incr_slot(dict, k, value.v, safe_write)
+    end
     if forcible then
       ngx.log(ngx.ERR, "increasing counter in shdict: lru eviction: key=", k)
       ok = false
@@ -45,44 +198,74 @@ local function sync(_, self)
       ok = false
     end
     if value.t then
-      self.dict:expire(k, value.t)
+      dict:expire(k, value.t)
     end
   end
+  clear_tab(str_incs)
 
-  clear_tab(self.increments)
-  if ok == false then
-    self.dict:incr(self.error_metric_name, 1, 0)
+  if ok == false and self.error_metric_name then
+    dict:incr(self.error_metric_name, 1, 0)
   end
 
   return ok
 end
 
-function _M.new(shdict_name, sync_interval, error_metric_name)
-  id = ngx.worker.id()
-
-  if not ngx_shared[shdict_name] then
+function _M.new(shdict_name, sync_interval, error_metric_name, kp, safe_write)
+  local id = ngx.worker.id()
+  local cur_dict = ngx_shared[shdict_name]
+  if not cur_dict then
     error("shared dict \"" .. (shdict_name or "nil") .. "\" not defined", 2)
   end
 
-  if not increments[shdict_name] then
-    increments[shdict_name] = {}
+  local st = state_by_dict[shdict_name]
+  if not st or st.dict ~= cur_dict then
+    local eff_kp = kp or "\255"
+    st = {
+      dict = cur_dict,
+      kp = eff_kp,
+      safe_write = (safe_write ~= false),
+      ctl_prefix = (eff_kp == "\255") and "__ngx_prom__"
+        or (eff_kp == "\0\255" and "" or string_sub(eff_kp, 1, -2)),
+      increments = {},
+      slot_increments = {},
+      leases = {},
+      sid_bytes_cache = {},
+      sid_cache_count = 0,
+      error_metrics = {},
+    }
+    state_by_dict[shdict_name] = st
+    timer_started[shdict_name] = nil
+  elseif safe_write then
+    st.safe_write = true
+  end
+  if error_metric_name then
+    st.error_metrics[error_metric_name] = true
   end
 
   local self = setmetatable({
-    dict = ngx_shared[shdict_name],
-    increments = increments[shdict_name],
+    dict = cur_dict,
+    state = st,
+    increments = st.increments,
+    slot_increments = st.slot_increments,
+    leases = st.leases,
+    sid_bytes_cache = st.sid_bytes_cache,
     error_metric_name = error_metric_name,
   }, mt)
 
   if sync_interval then
     sync_interval = tonumber(sync_interval)
-    if not sync_interval or sync_interval < 0 then
+    if not sync_interval or sync_interval ~= sync_interval
+        or sync_interval <= 0 or sync_interval == math_huge then
       error("expect sync_interval to be a positive number", 2)
     end
     if not timer_started[shdict_name] then
       ngx.log(ngx.DEBUG, "start timer for shdict ", shdict_name, " on worker ", id)
-      ngx.timer.every(sync_interval, sync, self)
-      timer_started[shdict_name] = true
+      local ok, err = ngx.timer.every(sync_interval, sync, self)
+      if ok then
+        timer_started[shdict_name] = true
+      else
+        ngx.log(ngx.ERR, "failed to start counter sync timer: ", err)
+      end
     end
   end
 
@@ -93,8 +276,44 @@ function _M:sync()
   return sync(false, self)
 end
 
+function _M:incr_slot(sid, slot, step, sid_bytes)
+  step = step or 1
+  if sid_bytes then
+    cache_sid_bytes(self.state, sid, sid_bytes)
+  end
+  local packed = sid * 256 + slot
+  local cur = self.slot_increments[packed]
+  if cur then
+    self.slot_increments[packed] = cur + step
+  else
+    self.slot_increments[packed] = step
+  end
+  return true
+end
+
+function _M:touch_lease(sid, exptime, sid_bytes)
+  if exptime and exptime > 0 and exptime < 0.001 then
+    exptime = 0.001
+  end
+  if sid_bytes then
+    cache_sid_bytes(self.state, sid, sid_bytes)
+  end
+  self.leases[sid] = exptime
+end
+
+function _M:discard_sid(sid, max_slot)
+  local base = sid * 256
+  for s = 0, (max_slot or 0) do
+    self.slot_increments[base + s] = nil
+  end
+  self.leases[sid] = nil
+end
+
 function _M:incr(key, step, exptime)
   step = step or 1
+  if exptime and exptime > 0 and exptime < 0.001 then
+    exptime = 0.001
+  end
   local value = self.increments[key]
   if value then
     value.v = step + value.v

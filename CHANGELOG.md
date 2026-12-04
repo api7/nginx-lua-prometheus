@@ -4,6 +4,28 @@ This file only calls out major changes. Please see [the list of Git commits](
 https://github.com/api7/nginx-lua-prometheus/commits/main) for the full list
 of changes.
 
+## Unreleased
+
+- Replace flat string-keyed shared-dict storage and worker-mirrored `KeyIndex`
+  with an ID-addressed structured `SeriesStore` and single-bucket discrete
+  histograms.
+- Behavior notes:
+  - Histogram exposition now emits complete `0`-count leading `le` buckets per
+    Prometheus text format specification, keeping buckets monotonically
+    non-decreasing under prefix sums.
+  - Default `lookup_max_size` increased from `1000` to `4096` per generation in
+    a two-generation (`hot`/`cold`) worker cache (up to `8192` series/metric).
+  - `key_index:list()` returns logical series names instead of internal bucket
+    suffixes or raw `shdict` value keys (shared dictionary entries now use a
+    compact binary key layout).
+  - Added `watermark_free_ratio` (default `0.05` / 5% reserved headroom; set `0`
+    to disable), `on_full` (`"drop_new"` by default, or `"overflow"`),
+    `max_series_per_metric`, and `on_full_callback` options to protect active
+    series from LRU eviction on cardinality spikes.
+  - `metric_data()` and `collect()` emit metric families in registration order
+    (and series in dense scan-position order) without global lexicographical
+    sorting across metric families.
+
 ## 1.3.0
 
 - Accept an optional exact label filter in `metric_data()` and `collect()`.
