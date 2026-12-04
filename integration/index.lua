@@ -122,8 +122,9 @@ ov_exp:inc(10, {"__overflow__"})
 ov._counter:sync()
 ngx.sleep(0.08)
 ov_exp:inc(5, {"__overflow__"})
+ov_exp:inc(1, {"__overflow__\255"})
 ov._counter:sync()
-assert(table.concat(ov:metric_data()):find('ov_exp_real{k="__overflow__"} 17\n', 1, true),
+assert(table.concat(ov:metric_data()):find('ov_exp_real{k="__overflow__"} 18\n', 1, true),
        "expiring overflow metric lost monotonicity on direct __overflow__ label")
 
 -- Cross-worker sibling counter del() must not mask invalidation on peer writer.

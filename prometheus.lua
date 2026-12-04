@@ -413,8 +413,9 @@ local function resolve_series(self, label_values)
           entry = nil
         else
           if is_gauge or (now + guard >= entry.lease_until) then
-            local lok, lerr, revived = store:renew_or_revive_lease(
-              entry.sid_bytes, self.exptime, self.max_slot)
+            local lok, lerr, revived, nsid, nsb = store:renew_or_revive_lease(
+              entry.sid, entry.sid_bytes, self.exptime, self.max_slot,
+              self.typ ~= TYPE_GAUGE)
             if not lok then
               if lerr == "reclaimed" then
                 self.lookup[ckey] = nil
@@ -424,8 +425,18 @@ local function resolve_series(self, label_values)
                 return nil, lerr or ERR_MSG_LRU_EVICTION
               end
             else
-              if revived and parent._counter then
-                parent._counter:discard_sid(entry.sid, self.max_slot)
+              if revived then
+                if parent._counter then
+                  parent._counter:discard_sid(entry.sid, self.max_slot)
+                end
+                invalidate_parent_lookups(parent)
+                local kp = store.kp
+                entry.sid = nsid
+                entry.sid_bytes = nsb
+                entry.vkey0 = kp .. "V" .. nsb .. SLOT_BYTES[0]
+                entry.skey = kp .. "S" .. nsb
+                self.lookup[ckey] = entry
+                self.lookup_size = 1
               end
               entry.lease_until = now + self.exptime
             end
@@ -442,11 +453,28 @@ local function resolve_series(self, label_values)
   end
 
   local label_suffix = format_label_suffix(self.label_names, label_values)
+  if parent.on_full == "overflow" and self.label_count > 0
+      and label_suffix == self._overflow_suffix then
+    if not self._overflow_entry or self._dict:get(self._overflow_entry.skey) == nil then
+      ensure_overflow_entry(parent, self)
+    end
+    if self._overflow_entry then
+      if self.lookup_size >= self.lookup_max_size then
+        self.lookup_cold = self.lookup
+        self.lookup = {}
+        self.lookup_size = 0
+      end
+      self.lookup[ckey] = self._overflow_entry
+      self.lookup_size = self.lookup_size + 1
+      return self._overflow_entry, nil
+    end
+  end
+
   local sid, sid_bytes, store_err, revived = store:get_or_create(
     self.name, label_suffix, self.max_slot, self.exptime,
     ERR_MSG_LRU_EVICTION, self.max_series, self.typ ~= TYPE_GAUGE)
-  if revived and sid and parent._counter then
-    parent._counter:discard_sid(sid, self.max_slot)
+  if revived then
+    invalidate_parent_lookups(parent)
   end
 
   if not sid then
@@ -1249,12 +1277,11 @@ function Prometheus:metric_data(options)
   if peer_names then
     for i = 1, #peer_names do
       local mname = peer_names[i]
-      local meta = self.peer_meta_cache[mname]
-      if not meta then
-        meta = store:get_metric_meta(mname)
-        if meta then
-          self.peer_meta_cache[mname] = meta
-        end
+      local meta = store:get_metric_meta(mname)
+      if meta then
+        self.peer_meta_cache[mname] = meta
+      else
+        meta = self.peer_meta_cache[mname]
       end
       if meta then
         out_n = emit_metric_family(self, meta, grouped[mname], output, out_n)

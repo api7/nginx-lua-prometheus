@@ -76,8 +76,11 @@ local function sync(_, self)
 
   -- Keep shared control counters warm in the shdict LRU queue
   local cp = st.ctl_prefix
+  dict:get(cp .. "schema_ver")
   dict:get(cp .. "v2_next_sid")
   dict:get(cp .. "v2_max_pos")
+  dict:get(cp .. "v2_free_top")
+  dict:get(cp .. "v2_has_expiring")
   dict:get(cp .. "v2_del_ver")
 
   clear_tab(alive_sids)
@@ -176,7 +179,8 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp)
     st = {
       dict = cur_dict,
       kp = eff_kp,
-      ctl_prefix = (eff_kp == "\255") and "__ngx_prom__" or string_sub(eff_kp, 1, -2),
+      ctl_prefix = (eff_kp == "\255") and "__ngx_prom__"
+        or (eff_kp == "\0\255" and "" or string_sub(eff_kp, 1, -2)),
       increments = {},
       slot_increments = {},
       leases = {},
@@ -199,7 +203,7 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp)
 
   if sync_interval then
     sync_interval = tonumber(sync_interval)
-    if not sync_interval or sync_interval < 0 then
+    if not sync_interval or sync_interval <= 0 then
       error("expect sync_interval to be a positive number", 2)
     end
     if not timer_started[shdict_name] then

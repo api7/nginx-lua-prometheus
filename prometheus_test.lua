@@ -1456,6 +1456,80 @@ function TestPrometheus:testExtremeBucketsReloadShapeAndDirectoryDedupe()
   local _, count = out:gsub('dedup_c{k="hot"} ', "")
   luaunit.assertEquals(count, 1)
   luaunit.assertEquals(parse_samples(self.p)['dedup_c{k="hot"}'], 4)
+  -- del() after D eviction and shadowing must remove all duplicate entries
+  dc:del({"hot"})
+  luaunit.assertNil(parse_samples(self.p)['dedup_c{k="hot"}'])
+end
+
+function TestPrometheus:testCrossWorkerRevivalIsolationOverflowUTF8AndLockTimeout()
+  -- 1. Invalid UTF-8 suffix after "__overflow__" must not wipe monotonic overflow
+  local ov_p = require("prometheus").init("metrics", {
+    on_full = "overflow",
+    max_series_per_metric = 3,
+  })
+  local ov_c = ov_p:counter("ov_utf8_exp", "Overflow UTF8", {"k"}, 1)
+  for i = 1, 4 do
+    ov_c:inc(1, {"u" .. i})
+  end
+  ov_c:inc(10, {"__overflow__"})
+  ov_p._counter:sync()
+  ov_c:inc(1, {"__overflow__\255"})
+  ov_p._counter:sync()
+  luaunit.assertEquals(parse_samples(ov_p)['ov_utf8_exp{k="__overflow__"}'], 13)
+
+  -- 2. Isolated second worker counter buffer must drop pre-expiry increments on revival
+  local rc_lib = require("prometheus_resty_counter")
+  local w1 = require("prometheus").init("metrics", {sync_interval = 2})
+  local w2 = require("prometheus").init("metrics", {sync_interval = 2})
+  local w2_st = {
+    dict = self.dict,
+    kp = "\255",
+    ctl_prefix = "__ngx_prom__",
+    increments = {},
+    slot_increments = {},
+    leases = {},
+    sid_bytes_cache = {},
+    sid_cache_count = 0,
+  }
+  w2._counter = setmetatable({
+    dict = self.dict,
+    state = w2_st,
+    increments = w2_st.increments,
+    slot_increments = w2_st.slot_increments,
+    leases = w2_st.leases,
+    sid_bytes_cache = w2_st.sid_bytes_cache,
+    error_metric_name = w2.error_metric_name,
+  }, {__index = rc_lib})
+
+  local c1 = w1:counter("xw_revive", "Cross worker revive", {"k"}, 1)
+  local c2 = w2:counter("xw_revive", "Cross worker revive", {"k"}, 1)
+  c2:inc(100, {"api"}) -- buffered in worker 2 before expiry
+  sleep(2)
+  c1:inc(1, {"api"})   -- worker 1 revives expired series with fresh sid
+  w1._counter:sync()
+  w2._counter:sync()   -- worker 2 late sync must drop stale +100
+  luaunit.assertEquals(parse_samples(w1)['xw_revive{k="api"}'], 1)
+
+  -- 3. Yieldable phase lock contention respects 50ms deadline instead of 3s stall
+  self.dict:set("__ngx_prom__v2_idx_lock", true, 5)
+  local sleeps = 0
+  local mock_t = 1000
+  local orig_sleep, orig_phase = ngx.sleep, ngx.get_phase
+  local orig_now, orig_upd = ngx.now, ngx.update_time
+  ngx.get_phase = function() return "content" end
+  ngx.now = function() return mock_t end
+  ngx.update_time = function() end
+  ngx.sleep = function(sec)
+    sleeps = sleeps + 1
+    mock_t = mock_t + (sec or 0)
+  end
+  c1:inc(1, {"lock_timeout_test"})
+  ngx.sleep = orig_sleep
+  ngx.get_phase = orig_phase
+  ngx.now = orig_now
+  ngx.update_time = orig_upd
+  self.dict:delete("__ngx_prom__v2_idx_lock")
+  luaunit.assertTrue(sleeps >= 45 and sleeps <= 55)
 end
 
 TestKeyIndex = {}
