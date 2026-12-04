@@ -144,14 +144,20 @@ assert(table.concat(peer:metric_data()):find('xdel_cb{k="x"} 3\n', 1, true),
 -- Small 64k lua_shared_dict must accept initial series and protect core metrics via watermark.
 if tiny_64k_prom then
   local tc = tiny_64k_prom:counter("tiny_c", "Tiny 64k counter", {"k"})
+  local th = tiny_64k_prom:histogram("tiny_h", "Tiny 64k hist", {"k"}, {0.01, 1, 10})
   tc:inc(1, {"core"})
+  th:observe(8.0, {"core"})
+  tiny_64k_prom._counter:sync()
   for i = 1, 500 do
     tc:inc(1, {"flood_" .. i})
+    th:observe(0.005, {"hflood_" .. i})
   end
   tiny_64k_prom._counter:sync()
   local tout = table.concat(tiny_64k_prom:metric_data())
   assert(tout:find('tiny_c{k="core"} 1\n', 1, true),
          "64k shared_dict rejected or evicted initial core series")
+  assert(tout:find('tiny_h_bucket{k="core",le="10"} 1\n', 1, true),
+         "histogram flood evicted core cold bucket on 64k dict")
 end
 
 -- Hot-reload migration from v1 flat shared_dict must clear v1 keys and record v2 cleanly.
@@ -210,5 +216,30 @@ if xw_revive_prom and ngx.worker.count and ngx.worker.count() >= 2 then
   assert(xw_del_out:find('xw_del_total{k="x"} 3\n', 1, true),
          "real cross-worker del() failed to invalidate peer lookup cache: " .. xw_del_out)
 end
+
+-- Ephemeral series hitting watermark + expiring must accept new series (auto and post-cleanup).
+if ngx.shared.wm_reclaim_metrics then
+  local wm_store = KeyIndex.new(ngx.shared.wm_reclaim_metrics, "_wm_reclaim_", 3600, true, 0.2)
+  for i = 1, 5000 do
+    wm_store:add("ephem_" .. i, "eviction", 0.05)
+  end
+  ngx.sleep(0.25)
+  assert(wm_store:add("after_auto_reclaim", "eviction", 60) == nil,
+         "watermark failed to reclaim expired series on demand")
+  wm_store:remove_expired_keys()
+  assert(wm_store:add("after_full_cleanup", "eviction", 60) == nil,
+         "free-stack slab pinning locked out new series after remove_expired_keys")
+end
+
+-- max_series_per_metric + exptime must accept new series once prior series expire.
+local ov_cap_exp = ov:counter("ov_cap_exp", "Capped expiring", {"k"}, 0.05)
+ov_cap_exp:inc(1, {"a"})
+ov_cap_exp:inc(1, {"b"})
+ov._counter:sync()
+ngx.sleep(0.25)
+ov_cap_exp:inc(1, {"c_fresh"})
+ov._counter:sync()
+assert(table.concat(ov:metric_data()):find('ov_cap_exp{k="c_fresh"} 1\n', 1, true),
+       "expired series blocked new series under max_series_per_metric")
 
 ngx.say("ok")

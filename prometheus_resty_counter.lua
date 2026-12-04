@@ -69,10 +69,33 @@ local function cache_sid_bytes(st, sid, sb)
   return sb
 end
 
+local function safe_incr_slot(dict, key, step, safe_write)
+  if not safe_write or not dict.safe_add then
+    return dict:incr(key, step, 0)
+  end
+  local newval, err, forcible = dict:incr(key, step)
+  if newval then
+    return newval, nil, forcible
+  end
+  if err ~= "not found" then
+    return nil, err, false
+  end
+  local aok, aerr, aforcible = dict:safe_add(key, step)
+  if aok then
+    return step, nil, aforcible
+  end
+  if aerr == "exists" then
+    local v2, err2, f2 = dict:incr(key, step)
+    return v2, err2, f2
+  end
+  return nil, aerr, false
+end
+
 local function sync(_, self)
   local dict = self.dict
   local st = self.state
   local kp = st.kp or "\255"
+  local safe_write = st.safe_write
   local ok = true
   local err, forcible
 
@@ -84,6 +107,7 @@ local function sync(_, self)
   dict:get(cp .. "v2_free_top")
   dict:get(cp .. "v2_has_expiring")
   dict:get(cp .. "v2_del_ver")
+  dict:get(cp .. "v2_reclaim_cur")
 
   clear_tab(alive_sids)
 
@@ -127,7 +151,7 @@ local function sync(_, self)
     end
     if alive then
       local vkey = kp .. "V" .. sb .. SLOT_BYTES[slot]
-      _, err, forcible = dict:incr(vkey, step, 0)
+      _, err, forcible = safe_incr_slot(dict, vkey, step, safe_write)
       if dict:get(kp .. "S" .. sb) == nil then
         dict:delete(vkey)
         alive_sids[sid] = false
@@ -155,7 +179,11 @@ local function sync(_, self)
   -- 3. Backward-compatible raw string-keyed increments.
   local str_incs = self.increments
   for k, value in pairs(str_incs) do
-    _, err, forcible = dict:incr(k, value.v, 0)
+    if k == self.error_metric_name then
+      _, err, forcible = dict:incr(k, value.v, 0)
+    else
+      _, err, forcible = safe_incr_slot(dict, k, value.v, safe_write)
+    end
     if forcible then
       ngx.log(ngx.ERR, "increasing counter in shdict: lru eviction: key=", k)
       ok = false
@@ -177,7 +205,7 @@ local function sync(_, self)
   return ok
 end
 
-function _M.new(shdict_name, sync_interval, error_metric_name, kp)
+function _M.new(shdict_name, sync_interval, error_metric_name, kp, safe_write)
   local id = ngx.worker.id()
   local cur_dict = ngx_shared[shdict_name]
   if not cur_dict then
@@ -190,6 +218,7 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp)
     st = {
       dict = cur_dict,
       kp = eff_kp,
+      safe_write = (safe_write ~= false),
       ctl_prefix = (eff_kp == "\255") and "__ngx_prom__"
         or (eff_kp == "\0\255" and "" or string_sub(eff_kp, 1, -2)),
       increments = {},
@@ -200,6 +229,8 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp)
     }
     state_by_dict[shdict_name] = st
     timer_started[shdict_name] = nil
+  elseif safe_write == false then
+    st.safe_write = false
   end
 
   local self = setmetatable({

@@ -212,38 +212,44 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     return
   end
   local set_fn = dict.safe_set or dict.set
+  local locked = acquire_lock(self, 2)
+  if not locked then
+    return
+  end
+  existing = dict:get(mkey)
+  if existing == buf then
+    release_lock(self)
+    return
+  end
   local wipe_old = false
   local cutoff_sid
-  local locked = acquire_lock(self, 2)
-  if locked then
-    existing = dict:get(mkey)
-    if existing == buf then
-      release_lock(self)
-      return
-    end
-    if existing ~= nil then
-      local old = self:get_metric_meta(metric_name)
-      local shape_changed = (not old) or (old.typ ~= typ) or (old.bucket_count ~= bcnt)
-      if not shape_changed and bcnt > 0 then
-        for i = 1, bcnt do
-          if not old.le_suffixes or old.le_suffixes[i] ~= le_suffixes[i] then
-            shape_changed = true
-            break
-          end
+  if existing ~= nil then
+    local old = self:get_metric_meta(metric_name)
+    local shape_changed = (not old) or (old.typ ~= typ) or (old.bucket_count ~= bcnt)
+    if not shape_changed and bcnt > 0 then
+      for i = 1, bcnt do
+        if not old.le_suffixes or old.le_suffixes[i] ~= le_suffixes[i] then
+          shape_changed = true
+          break
         end
       end
-      if shape_changed then
-        wipe_old = true
-        cutoff_sid = dict:get(self.next_sid_key)
+    end
+    if shape_changed then
+      wipe_old = true
+      cutoff_sid = math_max(dict:get(self.next_sid_key) or 0, self.known_next_sid)
+      if cutoff_sid <= 0 then
+        cutoff_sid = nil
       end
     end
-    set_fn(dict, mkey, buf)
-    release_lock(self)
-  else
-    set_fn(dict, mkey, buf)
   end
+  release_lock(self)
   if wipe_old then
     self:remove_metric(metric_name, cutoff_sid)
+  end
+  local locked2 = acquire_lock(self, 2)
+  set_fn(dict, mkey, buf)
+  if locked2 then
+    release_lock(self)
   end
 end
 
@@ -313,6 +319,7 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
   self.del_ver_key = prefix .. "v2_del_ver"
   self.flush_marker = prefix .. "flush_expired"
   self.wm_flush_key = prefix .. "v2_wm_flush"
+  self.reclaim_cursor_key = prefix .. "v2_reclaim_cur"
   self.wm_flush_cooldown_until = 0
   self.on_full_callback = on_full_callback
   self.known_next_sid = shared_dict:get(self.next_sid_key) or 0
@@ -323,8 +330,8 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
 
   local is_default_ratio = (watermark_free_ratio == nil)
   local ratio = is_default_ratio and 0.05 or tonumber(watermark_free_ratio)
-  if not ratio or ratio ~= ratio then
-    error("expect watermark_free_ratio to be a number", 2)
+  if not ratio or ratio ~= ratio or ratio < 0 or ratio >= 1 then
+    error("expect watermark_free_ratio to be a number in [0, 1)", 2)
   end
   self.watermark_free_ratio = ratio
   if shared_dict.capacity and ratio > 0 then
@@ -493,6 +500,7 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
       return false, err, false, nil, nil
     end
   end
+  dict:delete(lkey)
 
   local new_sid, alloc_err = alloc_monotonic_sid_locked(self)
   if not new_sid then
@@ -599,17 +607,27 @@ function SeriesStore:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot,
   local kp = self.kp
   local lkey = kp .. "L" .. sid_bytes
   if dict:get(lkey) ~= nil then
-    local ok, err = dict:expire(lkey, exptime)
-    if ok then
-      if dict:get(kp .. "S" .. sid_bytes) == nil then
-        dict:delete(lkey)
-        return false, "reclaimed", false, nil, nil
+    local can_fast_expire = true
+    if dict.ttl then
+      local rem_ttl = dict:ttl(lkey)
+      if rem_ttl == 0 then
+        return true, nil, false, sid, sid_bytes
       end
-      return true, nil, false, sid, sid_bytes
+      can_fast_expire = (rem_ttl ~= nil and rem_ttl > 0.05)
     end
-    if err ~= "not found" then
-      ngx.log(ngx.ERR, "error renewing lease in shdict: ", err)
-      return false, err, false, nil, nil
+    if can_fast_expire then
+      local ok, err = dict:expire(lkey, exptime)
+      if ok then
+        if dict:get(kp .. "S" .. sid_bytes) == nil then
+          dict:delete(lkey)
+          return false, "reclaimed", false, nil, nil
+        end
+        return true, nil, false, sid, sid_bytes
+      end
+      if err ~= "not found" then
+        ngx.log(ngx.ERR, "error renewing lease in shdict: ", err)
+        return false, err, false, nil, nil
+      end
     end
   else
     local sval = dict:get(kp .. "S" .. sid_bytes)
@@ -670,6 +688,75 @@ function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
   return sid, sid_bytes, nil, revived
 end
 
+local function is_below_watermark(self, dict)
+  if self.watermark_bytes <= 0 or not dict.free_space then
+    return false
+  end
+  local free = dict:free_space()
+  if free >= self.watermark_bytes then
+    return false
+  end
+  if (dict:get(self.free_top_key) or 0) > 0 then
+    return free < math_floor(self.watermark_bytes * 0.5)
+  end
+  return true
+end
+
+local function can_try_reclaim_expired(self, dict, now)
+  if not (self.has_expiring_entries or dict:get(self.has_exp_key) == true) then
+    return false
+  end
+  return now >= self.wm_flush_cooldown_until and dict:get(self.wm_flush_key) == nil
+end
+
+local function arm_reclaim_cooldown(self, dict, now)
+  self.wm_flush_cooldown_until = now + 0.2
+  if dict.safe_add then
+    dict:safe_add(self.wm_flush_key, true, 0.2)
+  end
+end
+
+-- Must be called while holding idx_lock.
+local function reclaim_expired_batch_locked(self, max_scan)
+  local dict = self.dict
+  local max_pos = self:get_max_pos()
+  if max_pos <= 0 then
+    return 0
+  end
+  local kp = self.kp
+  local limit = math_min(max_pos, max_scan or 1024)
+  local cur = dict:get(self.reclaim_cursor_key) or 0
+  local reclaimed = 0
+  for _ = 1, limit do
+    cur = (cur % max_pos) + 1
+    local sid = dict:get(kp .. "P" .. encode_u48(cur))
+    if sid then
+      local sb = encode_u48(sid)
+      local sval = dict:get(kp .. "S" .. sb)
+      if sval then
+        local _, _, has_exp = unpack_srecord(sval)
+        if has_exp and dict:get(kp .. "L" .. sb) == nil then
+          if delete_series_locked(self, sid, sb, sval) then
+            reclaimed = reclaimed + 1
+            if reclaimed >= 32 then
+              break
+            end
+          end
+        end
+      end
+    end
+  end
+  local set_fn = dict.safe_set or dict.set
+  set_fn(dict, self.reclaim_cursor_key, cur)
+  if reclaimed > 0 then
+    bump_del_ver(self)
+  end
+  if self.auto_flush_expired and dict.flush_expired then
+    dict:flush_expired(256)
+  end
+  return reclaimed
+end
+
 local function register_series_internal(self, metric_name, label_suffix, max_slot,
                                         exptime, err_msg_lru_eviction, max_series,
                                         prealloc_slot0, bypass_watermark)
@@ -707,22 +794,16 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
   end
 
   -- Unlocked fast-path checks before contending on v2_idx_lock
+  local now_pre = ngx.now and ngx.now() or 0
   if max_series and max_series > 0 then
     local cur_mcnt = dict:get(self.prefix .. "mcnt:" .. metric_name) or 0
-    if cur_mcnt >= max_series then
+    if cur_mcnt >= max_series and not can_try_reclaim_expired(self, dict, now_pre) then
       return nil, nil, "metric_max_series_exceeded"
     end
   end
 
-  if not bypass_watermark and self.watermark_bytes > 0 and dict.free_space
-      and dict:free_space() < self.watermark_bytes then
-    local now = ngx.now and ngx.now() or 0
-    local can_try_flush = self.auto_flush_expired
-      and dict.flush_expired ~= nil
-      and dict:get(self.has_exp_key) == true
-      and now >= self.wm_flush_cooldown_until
-      and dict:get(self.wm_flush_key) == nil
-    if not can_try_flush then
+  if not bypass_watermark and is_below_watermark(self, dict) then
+    if not can_try_reclaim_expired(self, dict, now_pre) then
       return nil, nil, notify_full()
     end
   end
@@ -756,31 +837,35 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     end
   end
 
+  local did_reclaim = false
   if max_series and max_series > 0 then
     local cur_mcnt = dict:get(self.prefix .. "mcnt:" .. metric_name) or 0
     if cur_mcnt >= max_series then
-      release_lock(self)
-      return nil, nil, "metric_max_series_exceeded"
+      local now = ngx.now and ngx.now() or 0
+      if can_try_reclaim_expired(self, dict, now) then
+        reclaim_expired_batch_locked(self, 1024)
+        did_reclaim = true
+        cur_mcnt = dict:get(self.prefix .. "mcnt:" .. metric_name) or 0
+      end
+      if cur_mcnt >= max_series then
+        if did_reclaim then
+          arm_reclaim_cooldown(self, dict, now)
+        end
+        release_lock(self)
+        return nil, nil, "metric_max_series_exceeded"
+      end
     end
   end
 
-  if not bypass_watermark and self.watermark_bytes > 0 and dict.free_space then
-    if dict:free_space() < self.watermark_bytes then
-      local now = ngx.now and ngx.now() or 0
-      if self.auto_flush_expired and dict.flush_expired
-          and dict:get(self.has_exp_key) == true
-          and now >= self.wm_flush_cooldown_until
-          and dict:get(self.wm_flush_key) == nil then
-        dict:flush_expired(256)
-      end
-      if dict:free_space() < self.watermark_bytes then
-        self.wm_flush_cooldown_until = now + 1
-        if dict.safe_add then
-          dict:safe_add(self.wm_flush_key, true, 1)
-        end
-        release_lock(self)
-        return nil, nil, notify_full()
-      end
+  if not bypass_watermark and is_below_watermark(self, dict) then
+    local now = ngx.now and ngx.now() or 0
+    if not did_reclaim and can_try_reclaim_expired(self, dict, now) then
+      reclaim_expired_batch_locked(self, 1024)
+    end
+    if is_below_watermark(self, dict) then
+      arm_reclaim_cooldown(self, dict, now)
+      release_lock(self)
+      return nil, nil, notify_full()
     end
   end
 

@@ -46,8 +46,11 @@ function SimpleDict:add(k, v, exptime)
 end
 
 function SimpleDict:safe_add(k, v, exptime)
-  local ok, err = self:add(k, v, exptime)
-  return ok, err
+  if self.no_memory or (self.free_bytes ~= nil and self.free_bytes <= 0) then
+    return nil, "no memory", false
+  end
+  local ok, err, forcible = self:add(k, v, exptime)
+  return ok, err, forcible
 end
 
 function SimpleDict:incr(k, v, init)
@@ -55,11 +58,16 @@ function SimpleDict:incr(k, v, init)
   if not self.dict then
     self.dict = {}
   end
-  if not self.dict[k] then
+  local e = self.dict[k]
+  if not e or (e["expired"] and e["expired"] < dict_now(self)) then
+    if init == nil then
+      return nil, "not found", false
+    end
     self.dict[k] = {value = init}
+    e = self.dict[k]
   end
-  self.dict[k]["value"] = self.dict[k]["value"] + (v or 1)
-  return self.dict[k]["value"], nil, forcible
+  e["value"] = e["value"] + (v or 1)
+  return e["value"], nil, forcible
 end
 
 function SimpleDict:get(k)
@@ -1594,6 +1602,66 @@ function TestPrometheus.testWatermarkFlushCooldownOverflowFilterAndKeyIndexDefau
   ngx.get_phase = orig_phase
   luaunit.assertEquals(p_si.sync_interval, 5)
   ngx.shared.si_metrics = nil
+end
+
+function TestPrometheus:testOnDemandExpiryReclaimFreeStackAndLabelTypeGuard()
+  -- 1. Non-table label_values logs error safely instead of throwing on #label_values
+  local c = self.p:counter("bad_lv_c", "Bad lv", {"k"})
+  local g = self.p:gauge("bad_lv_g", "Bad lv g")
+  c:inc(1, 200)
+  g:set(1, "not_a_table")
+  luaunit.assertEquals(parse_samples(self.p)["nginx_metric_errors_total"], 2)
+
+  -- 2. Invalid watermark_free_ratio >= 1 or < 0 fails fast on init
+  luaunit.assertErrorMsgContains("watermark_free_ratio", function()
+    require("prometheus").init("metrics", {watermark_free_ratio = 5})
+  end)
+
+  -- 3. On-demand expiry reclaim unblocks both max_series_per_metric and watermark
+  local t = 2000
+  local d = setmetatable({
+    cap_bytes = 1048576,
+    free_bytes = 1048576,
+    now_fn = function() return t end,
+  }, SimpleDict)
+  ngx.shared.reclaim_metrics = d
+  local orig_now = ngx.now
+  ngx.now = function() return t end
+
+  local p = require("prometheus").init("reclaim_metrics", {
+    watermark_free_ratio = 0.1,
+    max_series_per_metric = 2,
+  })
+  local mc = p:counter("cap_exp_c", "Cap exp", {"k"}, 2)
+  mc:inc(1, {"s1"})
+  mc:inc(1, {"s2"})
+  p._counter:sync()
+
+  -- Expire both series without calling remove_expired_keys(); new series must succeed!
+  t = 2005
+  d.free_bytes = 96000 -- simulate slab free_space pinned 1-2 pages below 10% watermark
+  mc:inc(7, {"s3_fresh"})
+  p._counter:sync()
+  luaunit.assertEquals(parse_samples(p)['cap_exp_c{k="s3_fresh"}'], 7)
+
+  -- 4. Non-expiring counter recovers after S<sid> eviction once check_at elapses
+  d.free_bytes = 1048576
+  local pc = p:counter("perm_heal_c", "Perm heal", {"k"})
+  pc:inc(10, {"p1"})
+  p._counter:sync()
+  for k in pairs(d.dict) do
+    if type(k) == "string" and k:sub(1, 2) == "\255S" then
+      d:delete(k)
+    end
+  end
+  d:delete("\255Dperm_heal_c\0{k=\"p1\"}")
+  t = 2010
+  pc:inc(5, {"p1"})
+  p._counter:sync()
+  luaunit.assertEquals(parse_samples(p)['perm_heal_c{k="p1"}'], 5)
+
+  ngx.now = orig_now
+  ngx.shared.reclaim_metrics = nil
 end
 
 TestKeyIndex = {}

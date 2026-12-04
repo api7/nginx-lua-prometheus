@@ -154,7 +154,7 @@ init_worker_by_lua_block {
 
 ### prometheus:counter()
 
-**syntax:** prometheus:counter(*name*, *description*, *label_names*)
+**syntax:** prometheus:counter(*name*, [*description*], [*label_names*], [*exptime*])
 
 Registers a counter. Should be called once for each counter from the
 [init_worker_by_lua_block](
@@ -186,7 +186,7 @@ init_worker_by_lua_block {
 
 ### prometheus:gauge()
 
-**syntax:** prometheus:gauge(*name*, *description*, *label_names*)
+**syntax:** prometheus:gauge(*name*, [*description*], [*label_names*], [*exptime*])
 
 Registers a gauge. Should be called once for each gauge from the
 [init_worker_by_lua_block](
@@ -213,8 +213,8 @@ init_worker_by_lua_block {
 
 ### prometheus:histogram()
 
-**syntax:** prometheus:histogram(*name*, *description*, *label_names*,
-  *buckets*)
+**syntax:** prometheus:histogram(*name*, [*description*], [*label_names*],
+  [*buckets*], [*exptime*])
 
 Registers a histogram. Should be called once for each histogram from the
 [init_worker_by_lua_block](
@@ -537,7 +537,7 @@ but will still be functional. The recommended older release to use is
 
 ### Run tests
 
-- `luacheck --globals ngx -- prometheus.lua`
+- `luacheck --globals ngx -- prometheus.lua prometheus_keys.lua prometheus_resty_counter.lua`
 - `lua prometheus_test.lua`
 - `cd integration && ./test.sh` (requires Docker and Go)
 

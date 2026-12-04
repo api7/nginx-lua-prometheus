@@ -271,6 +271,11 @@ end
 local cache_key_scratch = {}
 
 local function build_worker_cache_key(self, label_values)
+  if label_values ~= nil and type(label_values) ~= "table" then
+    return nil, string_format(
+      "invalid label_values for metric %s, expected table, got %s",
+      self.name, type(label_values))
+  end
   local n = self.label_count
   local cnt = label_values and #label_values or 0
   if cnt ~= n then
@@ -455,6 +460,17 @@ local function resolve_series(self, label_values)
           end
         end
       end
+    elseif not entry.is_overflow then
+      now = ngx.now()
+      if now >= entry.check_at then
+        if self._dict:get(entry.skey) == nil then
+          self.lookup[ckey] = nil
+          self.lookup_cold[ckey] = nil
+          entry = nil
+        else
+          entry.check_at = now + self._alive_check_step
+        end
+      end
     end
     if entry then
       return entry, nil
@@ -507,8 +523,7 @@ local function resolve_series(self, label_values)
     sid_bytes = sid_bytes,
     vkey0 = kp .. "V" .. sid_bytes .. SLOT_BYTES[0],
     skey = kp .. "S" .. sid_bytes,
-    check_at = (self.exptime and self.exptime > 0)
-               and (now + self._alive_check_step) or 0,
+    check_at = now + self._alive_check_step,
     lease_until = (self.exptime and self.exptime > 0)
                   and (now + self.exptime) or 0,
     is_overflow = false,
@@ -568,9 +583,27 @@ local function inc_gauge(self, value, label_values)
     return
   end
 
-  local _, ierr, forcible = self._dict:incr(entry.vkey0, num, 0)
-  if self._dict:get(entry.skey) == nil then
-    self._dict:delete(entry.vkey0)
+  local dict = self._dict
+  local _, ierr, forcible
+  if self._store.watermark_bytes > 0 and dict.safe_add then
+    local nv
+    nv, ierr, forcible = dict:incr(entry.vkey0, num)
+    if not nv and ierr == "not found" then
+      local aok, aerr, af = dict:safe_add(entry.vkey0, num)
+      if aok then
+        ierr = nil
+        forcible = af
+      elseif aerr == "exists" then
+        _, ierr, forcible = dict:incr(entry.vkey0, num)
+      else
+        ierr = aerr
+      end
+    end
+  else
+    _, ierr, forcible = dict:incr(entry.vkey0, num, 0)
+  end
+  if dict:get(entry.skey) == nil then
+    dict:delete(entry.vkey0)
   elseif ierr or forcible then
     self._log_error_kv(self.name, num, ierr or ERR_MSG_LRU_EVICTION)
   end
@@ -592,7 +625,8 @@ local function set_gauge(self, value, label_values)
     return
   end
 
-  local _, serr, forcible = self._dict:set(entry.vkey0, num)
+  local set_fn = (self._store.watermark_bytes > 0 and self._dict.safe_set) or self._dict.set
+  local _, serr, forcible = set_fn(self._dict, entry.vkey0, num)
   if self._dict:get(entry.skey) == nil then
     self._dict:delete(entry.vkey0)
   elseif serr or forcible then
@@ -846,7 +880,7 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
     _dict = self.dict,
     reset = reset_metric,
     exptime = exptime,
-    _alive_check_step = (exptime and exptime > 0) and math_min(exptime * 0.5, 2) or 0,
+    _alive_check_step = (exptime and exptime > 0) and math_min(exptime * 0.5, 2) or 2,
     max_slot = max_slot,
     max_series = self.max_series_per_metric,
     is_error_metric = (name == self.error_metric_name),
@@ -959,7 +993,8 @@ function Prometheus:init_worker(sync_interval)
   end
   self.sync_interval = sync_interval or self.sync_interval or DEFAULT_SYNC_INTERVAL
   local counter_instance, err = resty_counter_lib.new(
-    self.dict_name, self.sync_interval, self.error_metric_name, self.key_index.kp)
+    self.dict_name, self.sync_interval, self.error_metric_name,
+    self.key_index.kp, self.key_index.watermark_bytes > 0)
   if err then
     error(err, 2)
   end
