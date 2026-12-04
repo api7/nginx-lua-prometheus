@@ -108,7 +108,8 @@ section of nginx configuration.
     to 1.
   * `lookup_max_size` (number): maximum size of each generation in the
     two-generation per-metric worker lookup cache (`hot` and `cold`). Defaults
-    to 16384. Active series in the `cold` generation are promoted to `hot` on
+    to 4096 (up to 8192 cached series across both generations per metric per
+    worker). Active series in the `cold` generation are promoted to `hot` on
     access without touching `lua_shared_dict` or wiping the active working set.
   * `watermark_free_ratio` (number): fraction of `lua_shared_dict` capacity
     reserved as a safety watermark before rejecting brand-new series
@@ -445,6 +446,17 @@ prometheus:collect({
 The labels are only added on output: errors are still counted under the bare
 metric name, so counting an error never needs a new key in the shared
 dictionary.
+
+### Storage and exposition notes (v2)
+
+- **Complete zero-count leading histogram buckets**: `metric_data()` and
+  `collect()` compute cumulative buckets from sparse per-bucket slots and emit
+  every configured `le` boundary (including `0`-count leading buckets), ensuring
+  strict bucket monotonicity in accordance with the Prometheus text format.
+- **Logical series listing and binary `shdict` layout**: internal shared-dict
+  nodes use a compact binary key layout instead of plaintext metric keys, and
+  `key_index:list()` returns logical series names (such as `http_latency{...}`)
+  rather than individual `_bucket`/`_count`/`_sum` sub-keys.
 
 ## Caveats
 

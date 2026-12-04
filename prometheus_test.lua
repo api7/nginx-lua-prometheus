@@ -115,6 +115,25 @@ function SimpleDict:flush_expired(n)
   return flushed
 end
 
+function SimpleDict:capacity()
+  return self.cap_bytes or (10 * 1048576)
+end
+
+function SimpleDict:free_space()
+  if self.free_bytes ~= nil then
+    return self.free_bytes
+  end
+  return self:capacity()
+end
+
+function SimpleDict:safe_set(k, v, exptime)
+  if self.no_memory or (self.free_bytes ~= nil and self.free_bytes <= 0) then
+    return nil, "no memory", false
+  end
+  local ok, err, forcible = self:set(k, v, exptime)
+  return ok, err, forcible
+end
+
 function SimpleDict:ttl(k)
   local e = self.dict and self.dict[k]
   if not e then
@@ -989,9 +1008,9 @@ function TestPrometheus:testLookupMaxSize()
   luaunit.assertEquals(c.lookup_size, 0)
   luaunit.assertEquals(g.lookup_size, 0)
   luaunit.assertEquals(h.lookup_size, 0)
-  luaunit.assertEquals(c.lookup_max_size, 16384)
-  luaunit.assertEquals(g.lookup_max_size, 16384)
-  luaunit.assertEquals(h.lookup_max_size, 16384)
+  luaunit.assertEquals(c.lookup_max_size, 4096)
+  luaunit.assertEquals(g.lookup_max_size, 4096)
+  luaunit.assertEquals(h.lookup_max_size, 4096)
 
   for _, max_size in ipairs({10, 17, 101}) do
     local p1 = require("prometheus").init("metrics", {lookup_max_size = max_size})
@@ -1013,6 +1032,13 @@ function TestPrometheus:testLookupMaxSize()
       luaunit.assertEquals(g1.lookup_size, (i % max_size) + 1)
       luaunit.assertEquals(h1.lookup_size, (i % max_size) + 1)
     end
+
+    -- Verify cold generation promotion back into hot lookup without shdict access
+    local cold_tag = tostring(max_size)
+    luaunit.assertNotNil(c1.lookup_cold[cold_tag])
+    luaunit.assertNil(c1.lookup[cold_tag])
+    c1:inc(2, {cold_tag})
+    luaunit.assertNotNil(c1.lookup[cold_tag])
   end
 
   luaunit.assertEquals(self.dict:get("nginx_metric_errors_total"), 0)
@@ -1115,7 +1141,7 @@ function TestPrometheus:testColdHistogramBucketSurvivesWhileSeriesLive()
   luaunit.assertEquals(s['cold_hist_count{r="api"}'], 1)
 end
 
-function TestPrometheus:testWatermarkAndMaxSeriesProtection()
+function TestPrometheus.testWatermarkAndMaxSeriesProtection()
   local full_notifications = 0
   local p = require("prometheus").init("metrics", {
     max_series_per_metric = 3,
@@ -1125,18 +1151,186 @@ function TestPrometheus:testWatermarkAndMaxSeriesProtection()
     end,
   })
   local c = p:counter("capped", "Capped counter", {"k"})
+  local unused = p:counter("capped_unused", "Unused capped counter", {"k"})
+  luaunit.assertNotNil(unused)
+  -- Unused overflow series must not emit phantom `0` samples before any overflow
+  luaunit.assertNil(parse_samples(p)['capped{k="__overflow__"}'])
+  luaunit.assertNil(parse_samples(p)['capped_unused{k="__overflow__"}'])
+
   for i = 1, 5 do
     c:inc(1, {"k" .. i})
   end
   local s = parse_samples(p)
-  -- __overflow__ takes 1 slot, plus 2 user series, routing remaining 3 into __overflow__
   luaunit.assertEquals(s['capped{k="k1"}'], 1)
   luaunit.assertEquals(s['capped{k="k2"}'], 1)
   luaunit.assertEquals(s['capped{k="__overflow__"}'], 3)
   luaunit.assertEquals(full_notifications, 0)
+
+  -- reset() must preserve overflow handling on subsequent overflows
+  c:reset()
+  for i = 1, 4 do
+    c:inc(1, {"r" .. i})
+  end
+  s = parse_samples(p)
+  luaunit.assertEquals(s['capped{k="__overflow__"}'], 2)
 end
 
-function TestPrometheus:testPeerInstanceRendersUnregisteredMetrics()
+function TestPrometheus:testWatermarkDropNewAndRollback()
+  -- Check free_space < watermark_bytes triggers on_full_callback + drop_new
+  local d = setmetatable({cap_bytes = 1048576, free_bytes = 1048576}, SimpleDict)
+  ngx.shared.wm_metrics = d
+  local cb_calls = 0
+  local p = require("prometheus").init("wm_metrics", {
+    watermark_free_ratio = 0.1,
+    on_full = "drop_new",
+    on_full_callback = function()
+      cb_calls = cb_calls + 1
+    end,
+  })
+  local c = p:counter("wm_c", "WM", {"k"})
+  c:inc(1, {"core"})
+  luaunit.assertEquals(parse_samples(p)['wm_c{k="core"}'], 1)
+
+  d.free_bytes = 100 -- below 10% watermark (104857.6 B)
+  c:inc(1, {"flood1"})
+  c:inc(1, {"flood2"})
+  luaunit.assertTrue(cb_calls >= 2)
+  local s = parse_samples(p)
+  luaunit.assertEquals(s['wm_c{k="core"}'], 1)
+  luaunit.assertNil(s['wm_c{k="flood1"}'])
+  luaunit.assertEquals(p:stats().max_pos, 1)
+  luaunit.assertEquals(p:stats().free_positions, 0)
+
+  -- Check safe_set "no memory" rollback leaves max_pos and free_positions intact
+  d.free_bytes = 1048576
+  d.no_memory = true
+  c:inc(1, {"nomem"})
+  d.no_memory = false
+  s = parse_samples(p)
+  luaunit.assertNil(s['wm_c{k="nomem"}'])
+  luaunit.assertEquals(p:stats().max_pos, 1)
+  luaunit.assertEquals(p:stats().free_positions, 0)
+  ngx.shared.wm_metrics = self.dict
+end
+
+function TestPrometheus:testNearExpiryHistogramPreservesColdBuckets()
+  local d = setmetatable({}, SimpleDict)
+  ngx.shared.exp_edge_metrics = d
+  local t = 1000
+  local orig_now, orig_time = ngx.now, os.time
+  ngx.now = function() return t end
+  os.time = function() return t end
+
+  local p = require("prometheus").init("exp_edge_metrics", {sync_interval = 1})
+  local h = p:histogram("edge_h", "Edge", {"r"}, {0.1, 1, 5}, 3)
+  h:observe(4.5, {"api"}) -- hits le=5 bucket at t=1000 (lease expires at 1003)
+  p._counter:sync()
+  luaunit.assertEquals(parse_samples(p)['edge_h_bucket{r="api",le="5"}'], 1)
+
+  -- Simulate observation at t=1002 (within 3s TTL, within guard window of 2s),
+  -- then sync() firing after t=1003: lease was renewed synchronously at t=1002!
+  t = 1002
+  h:observe(0.05, {"api"})
+  t = 1004
+  p._counter:sync()
+
+  local s = parse_samples(p)
+  luaunit.assertEquals(s['edge_h_bucket{r="api",le="0.1"}'], 1)
+  luaunit.assertEquals(s['edge_h_bucket{r="api",le="5"}'], 2)
+  luaunit.assertEquals(s['edge_h_count{r="api"}'], 2)
+
+  ngx.now = orig_now
+  os.time = orig_time
+  ngx.shared.exp_edge_metrics = self.dict
+end
+
+function TestPrometheus.testImmediateCrossWorkerDelAndRecreate()
+  local writer = require("prometheus").init("metrics")
+  local reader = require("prometheus").init("metrics")
+  local wg = writer:gauge("xdel_g", "Cross del gauge", {"k"})
+  local rg = reader:gauge("xdel_g", "Cross del gauge", {"k"})
+
+  wg:set(10, {"a"})
+  luaunit.assertEquals(parse_samples(reader)['xdel_g{k="a"}'], 10)
+
+  -- Delete from reader while writer has entry cached, then immediately set on writer
+  rg:del({"a"})
+  wg:set(42, {"a"})
+  luaunit.assertEquals(parse_samples(reader)['xdel_g{k="a"}'], 42)
+end
+
+function TestPrometheus:testInvalidValuesAndBuckets()
+  local c = self.p:counter("val_c", "Val counter")
+  local g = self.p:gauge("val_g", "Val gauge")
+  local h = self.p:histogram("val_h", "Val hist", nil, {1, 10})
+
+  -- Numeric string should work; NaN, Inf, non-numeric strings should error safely
+  g:set("42")
+  c:inc("3")
+  h:observe("5")
+  g:set(0 / 0)
+  g:inc("abc")
+  c:inc(1 / 0)
+  h:observe("not-a-number")
+  self.p:histogram("bad_inf_h", "Bad", nil, {1, 1 / 0})
+  self.p:histogram("bad_unsorted_h", "Bad", nil, {10, 1})
+
+  local s = parse_samples(self.p)
+  luaunit.assertEquals(s["val_g"], 42)
+  luaunit.assertEquals(s["val_c"], 3)
+  luaunit.assertEquals(s["val_h_count"], 1)
+  luaunit.assertEquals(s["nginx_metric_errors_total"], 6)
+end
+
+function TestPrometheus.testInitThenInitWorkerPhaseSplit()
+  ngx.shared.phase_metrics = setmetatable({}, SimpleDict)
+  local orig_phase = ngx.get_phase
+  ngx.get_phase = function() return "init" end
+  local timer_calls = 0
+  local orig_every, orig_at = ngx.timer.every, ngx.timer.at
+  ngx.timer.every = function() timer_calls = timer_calls + 1; return true end
+  ngx.timer.at = function() timer_calls = timer_calls + 1; return true end
+
+  local p = require("prometheus").init("phase_metrics")
+  luaunit.assertEquals(timer_calls, 0) -- no timers started in init_by_lua
+
+  ngx.get_phase = function() return "init_worker" end
+  p:init_worker(2)
+  luaunit.assertEquals(timer_calls, 2) -- counter sync timer + KeyIndex cleanup timer
+
+  ngx.get_phase = orig_phase
+  ngx.timer.every = orig_every
+  ngx.timer.at = orig_at
+  luaunit.assertEquals(p:stats().active_series, 0)
+  ngx.shared.phase_metrics = nil
+end
+
+function TestPrometheus:testControlKeyEvictionRecovery()
+  local c = self.p:counter("ctl_c", "Control recovery", {"k"})
+  c:inc(10, {"s1"})
+  c:inc(20, {"s2"})
+  self.p._counter:sync()
+
+  -- Simulate LRU eviction of both control counters
+  self.dict:delete("__ngx_prom__v2_max_pos")
+  self.dict:delete("__ngx_prom__v2_next_sid")
+
+  c:inc(5, {"s3"})
+  local s = parse_samples(self.p)
+  luaunit.assertEquals(s['ctl_c{k="s1"}'], 10)
+  luaunit.assertEquals(s['ctl_c{k="s2"}'], 20)
+  luaunit.assertEquals(s['ctl_c{k="s3"}'], 5)
+end
+
+function TestPrometheus:testOversizedKeyRejectedWithoutThrow()
+  local huge = string.rep("x", 70000)
+  local c = self.p:counter("huge_c", "Huge", {"k"})
+  c:inc(1, {huge})
+  local s = parse_samples(self.p)
+  luaunit.assertEquals(s["nginx_metric_errors_total"], 1)
+end
+
+function TestPrometheus.testPeerInstanceRendersUnregisteredMetrics()
   local writer = require("prometheus").init("metrics")
   local reader = require("prometheus").init("metrics")
   local wg = writer:gauge("peer_g", "Peer gauge", {"k"})

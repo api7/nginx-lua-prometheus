@@ -74,9 +74,44 @@ local peer_removable = peer:gauge("removable", "Deleted metric")
 peer:gauge("tail", "Permanent metric")
 assert(not table.concat(peer:metric_data()):find("\ntarget 1\n", 1, true))
 peer_removable:del()
+-- Immediate recreation by peer writer after cross-worker del() must become visible.
+removable:set(99)
 target:set(42)
-assert(table.concat(peer:metric_data()):find("\ntarget 42\n", 1, true),
+local after_del = table.concat(peer:metric_data())
+assert(after_del:find("\ntarget 42\n", 1, true),
        "public API omitted the returning metric")
+assert(after_del:find("\nremovable 99\n", 1, true),
+       "immediate recreate after cross-worker del() was lost")
+
+-- Near-expiry histogram observation must renew lease synchronously and keep cold buckets.
+local near_exp_hist = p:histogram("near_exp_hist", "Near expiry hist", {"r"}, {0.1, 1, 5}, 0.25)
+near_exp_hist:observe(4.5, {"api"})
+p._counter:sync()
+ngx.sleep(0.15)
+near_exp_hist:observe(0.05, {"api"})
+ngx.sleep(0.15)
+p._counter:sync()
+local near_out = table.concat(p:metric_data())
+assert(near_out:find('near_exp_hist_bucket{r="api",le="0.1"} 1\n', 1, true),
+       "near-expiry histogram fast bucket missing")
+assert(near_out:find('near_exp_hist_bucket{r="api",le="5"} 2\n', 1, true),
+       "near-expiry histogram cold bucket lost")
+
+-- Overflow policy must not emit phantom 0 before any overflow, and must work when triggered.
+local ov = index_overflow
+local oc = ov:counter("ov_real", "Overflow real", {"k"})
+local ov_unused = ov:counter("ov_unused", "Unused overflow real", {"k"})
+assert(ov_unused ~= nil)
+ov._counter:sync()
+assert(not table.concat(ov:metric_data()):find('ov_unused{k="__overflow__"}', 1, true),
+       "unused overflow metric emitted phantom 0")
+for i = 1, 4 do
+  oc:inc(1, {"item" .. i})
+end
+ov._counter:sync()
+local ov_out = table.concat(ov:metric_data())
+assert(ov_out:find('ov_real{k="__overflow__"} 2\n', 1, true),
+       "overflow aggregation failed in real OpenResty")
 
 -- Reader and writer can register different metric families in the same dict.
 local owned = p:gauge("writer_only", "Writer-only metric", {"instance_id"})

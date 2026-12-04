@@ -52,22 +52,23 @@ local mt = { __index = _M }
 local state_by_dict = {}
 local timer_started = {}
 
-local function renew_or_revive_lease(dict, sid_bytes, exptime, max_slot)
-  local lkey = "\255L" .. sid_bytes
+local function renew_or_revive_lease(dict, sid_bytes, exptime, max_slot, kp)
+  kp = kp or "\255"
+  local lkey = kp .. "L" .. sid_bytes
   if dict:get(lkey) ~= nil then
     local ok, err = dict:expire(lkey, exptime)
     if ok then
-      return true
+      return true, nil
     end
     if err ~= "not found" then
       ngx.log(ngx.ERR, "error renewing lease in shdict: ", err)
-      return false
+      return false, err
     end
   end
 
   -- Lease had already expired (or was evicted): clear stale value slots before
   -- reviving the lease so expired counters/histograms restart cleanly from 0.
-  local vprefix = "\255V" .. sid_bytes
+  local vprefix = kp .. "V" .. sid_bytes
   for s = 0, (max_slot or 0) do
     dict:delete(vprefix .. SLOT_BYTES[s])
   end
@@ -75,62 +76,73 @@ local function renew_or_revive_lease(dict, sid_bytes, exptime, max_slot)
   local set_fn = dict.safe_set or dict.set
   local ok, err, forcible = set_fn(dict, lkey, 1, exptime)
   if forcible or not ok then
-    ngx.log(ngx.ERR, "error setting lease in shdict: ", err or "lru eviction")
-    return false
+    local msg = err or "lru eviction"
+    ngx.log(ngx.ERR, "error setting lease in shdict: ", msg)
+    return false, msg
   end
-  return true
+  return true, nil
 end
 
 _M.renew_or_revive_lease = renew_or_revive_lease
 
 local alive_sids = {}
 
+local function cache_sid_bytes(st, sid, sb)
+  local cache = st.sid_bytes_cache
+  local existing = cache[sid]
+  if existing then
+    return existing
+  end
+  sb = sb or encode_u48(sid)
+  cache[sid] = sb
+  st.sid_cache_count = st.sid_cache_count + 1
+  return sb
+end
+
 local function sync(_, self)
   local dict = self.dict
+  local st = self.state
+  local kp = st.kp or "\255"
   local ok = true
   local err, forcible
 
+  -- Keep shared control counters warm in the shdict LRU queue
+  dict:get("__ngx_prom__v2_next_sid")
+  dict:get("__ngx_prom__v2_max_pos")
+
   clear_tab(alive_sids)
 
-  -- 1. Renew/revive series leases first so revived expired series clear stale
-  --    slots BEFORE the new batch's increments are applied.
+  -- 1. Extend live series leases in place. Note: expired series revival and
+  --    slot clearing happen synchronously in resolve_series BEFORE buffering
+  --    new increments, so sync() never wipes slots of an active batch.
   local leases = self.leases
-  local lease_slots = self.lease_max_slots
-  local sid_bytes_cache = self.sid_bytes_cache
   for sid, exptime in pairs(leases) do
-    local sb = sid_bytes_cache[sid]
-    if not sb then
-      sb = encode_u48(sid)
-      sid_bytes_cache[sid] = sb
-    end
-    local alive = dict:get("\255S" .. sb) ~= nil
+    local sb = cache_sid_bytes(st, sid, nil)
+    local alive = dict:get(kp .. "S" .. sb) ~= nil
     alive_sids[sid] = alive
-    if alive then
-      if not renew_or_revive_lease(dict, sb, exptime, lease_slots[sid]) then
+    if alive and dict:get(kp .. "L" .. sb) ~= nil then
+      local eok, eerr = dict:expire(kp .. "L" .. sb, exptime)
+      if not eok and eerr ~= "not found" then
+        ngx.log(ngx.ERR, "error renewing lease in shdict: ", eerr)
         ok = false
       end
     end
   end
   clear_tab(leases)
-  clear_tab(lease_slots)
 
   -- 2. Flush packed integer-keyed slot increments (zero table alloc per window).
   local slot_incs = self.slot_increments
   for packed, step in pairs(slot_incs) do
     local slot = packed % 256
     local sid = math_floor((packed - slot) / 256)
-    local sb = sid_bytes_cache[sid]
-    if not sb then
-      sb = encode_u48(sid)
-      sid_bytes_cache[sid] = sb
-    end
+    local sb = cache_sid_bytes(st, sid, nil)
     local alive = alive_sids[sid]
     if alive == nil then
-      alive = dict:get("\255S" .. sb) ~= nil
+      alive = dict:get(kp .. "S" .. sb) ~= nil
       alive_sids[sid] = alive
     end
     if alive then
-      local vkey = "\255V" .. sb .. SLOT_BYTES[slot]
+      local vkey = kp .. "V" .. sb .. SLOT_BYTES[slot]
       _, err, forcible = dict:incr(vkey, step, 0)
       if forcible then
         ngx.log(ngx.ERR, "increasing slot counter in shdict: lru eviction: sid=", sid)
@@ -146,9 +158,9 @@ local function sync(_, self)
   clear_tab(slot_incs)
   clear_tab(alive_sids)
 
-  if self.sid_cache_count > 32768 then
-    clear_tab(sid_bytes_cache)
-    self.sid_cache_count = 0
+  if st.sid_cache_count > 32768 then
+    clear_tab(st.sid_bytes_cache)
+    st.sid_cache_count = 0
   end
 
   -- 3. Backward-compatible raw string-keyed increments.
@@ -176,7 +188,7 @@ local function sync(_, self)
   return ok
 end
 
-function _M.new(shdict_name, sync_interval, error_metric_name)
+function _M.new(shdict_name, sync_interval, error_metric_name, kp)
   local id = ngx.worker.id()
   local cur_dict = ngx_shared[shdict_name]
   if not cur_dict then
@@ -187,11 +199,12 @@ function _M.new(shdict_name, sync_interval, error_metric_name)
   if not st or st.dict ~= cur_dict then
     st = {
       dict = cur_dict,
+      kp = kp or "\255",
       increments = {},
       slot_increments = {},
       leases = {},
-      lease_max_slots = {},
       sid_bytes_cache = {},
+      sid_cache_count = 0,
     }
     state_by_dict[shdict_name] = st
     timer_started[shdict_name] = nil
@@ -199,12 +212,11 @@ function _M.new(shdict_name, sync_interval, error_metric_name)
 
   local self = setmetatable({
     dict = cur_dict,
+    state = st,
     increments = st.increments,
     slot_increments = st.slot_increments,
     leases = st.leases,
-    lease_max_slots = st.lease_max_slots,
     sid_bytes_cache = st.sid_bytes_cache,
-    sid_cache_count = 0,
     error_metric_name = error_metric_name,
   }, mt)
 
@@ -229,9 +241,8 @@ end
 
 function _M:incr_slot(sid, slot, step, sid_bytes)
   step = step or 1
-  if sid_bytes and not self.sid_bytes_cache[sid] then
-    self.sid_bytes_cache[sid] = sid_bytes
-    self.sid_cache_count = self.sid_cache_count + 1
+  if sid_bytes then
+    cache_sid_bytes(self.state, sid, sid_bytes)
   end
   local packed = sid * 256 + slot
   local cur = self.slot_increments[packed]
@@ -243,13 +254,11 @@ function _M:incr_slot(sid, slot, step, sid_bytes)
   return true
 end
 
-function _M:touch_lease(sid, exptime, max_slot, sid_bytes)
-  if sid_bytes and not self.sid_bytes_cache[sid] then
-    self.sid_bytes_cache[sid] = sid_bytes
-    self.sid_cache_count = self.sid_cache_count + 1
+function _M:touch_lease(sid, exptime, sid_bytes)
+  if sid_bytes then
+    cache_sid_bytes(self.state, sid, sid_bytes)
   end
   self.leases[sid] = exptime
-  self.lease_max_slots[sid] = max_slot or 0
 end
 
 function _M:incr(key, step, exptime)

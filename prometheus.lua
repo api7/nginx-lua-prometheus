@@ -1,7 +1,7 @@
 --- @module Prometheus
 --
 -- Structured Series-ID + Single-Bucket Prometheus client for OpenResty/Nginx.
--- Preserves 100% public API compatibility with nginx-lua-prometheus 1.x while:
+-- Preserves public API compatibility with nginx-lua-prometheus 1.x while:
 --   1. Storing 1 metadata entry per logical series instead of 18+18 per histogram.
 --   2. Recording histograms in single discrete buckets (O(log B) binary search)
 --      and computing cumulative prefix sums at exposition with strict monotonicity.
@@ -25,7 +25,6 @@ local error = error
 local type = type
 local pairs = pairs
 local ipairs = ipairs
-local select = select
 local tonumber = tonumber
 local tostring = tostring
 local setmetatable = setmetatable
@@ -35,7 +34,9 @@ local string_format = string.format
 local string_sub = string.sub
 local table_concat = table.concat
 local table_sort = table.sort
+local math_abs = math.abs
 local math_floor = math.floor
+local math_huge = math.huge
 local math_max = math.max
 local math_min = math.min
 local get_phase = ngx.get_phase
@@ -65,7 +66,7 @@ local can_yield_phases = {
 local DEFAULT_ERROR_METRIC_NAME = "nginx_metric_errors_total"
 local DEFAULT_SYNC_INTERVAL = 1
 local MAX_REMOVE_EXPIRED_KEYS_INTERVAL = 3600
-local DEFAULT_LOOKUP_MAX_SIZE = 16384
+local DEFAULT_LOOKUP_MAX_SIZE = 4096
 local DEFAULT_BUCKETS = {0.005, 0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.2, 0.3,
                          0.4, 0.5, 0.75, 1, 1.5, 2, 3, 4, 5, 10}
 local KEY_INDEX_PREFIX = "__ngx_prom__"
@@ -146,6 +147,14 @@ local function sanitize_and_escape_label(str)
     return str:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n")
   end
   return str
+end
+
+local function to_finite_number(value)
+  local num = tonumber(value)
+  if not num or num ~= num or math_abs(num) == math_huge then
+    return nil
+  end
+  return num
 end
 
 local function table_to_string(t)
@@ -274,26 +283,51 @@ local function build_worker_cache_key(self, label_values)
   return table_concat(cache_key_scratch, "", 1, k)
 end
 
+local function ensure_overflow_entry(parent, metric)
+  if parent.on_full ~= "overflow" or metric.label_count <= 0 then
+    return
+  end
+  local ov_labels = {}
+  for i = 1, metric.label_count do
+    ov_labels[i] = "__overflow__"
+  end
+  local ov_suffix = format_label_suffix(metric.label_names, ov_labels)
+  -- Never preallocate slot 0 for __overflow__ so unused metrics never emit
+  -- phantom `__overflow__ 0` samples.
+  local ov_sid, ov_sb = parent.key_index:get_or_create(
+    metric.name, ov_suffix, metric.max_slot, nil, ERR_MSG_LRU_EVICTION, nil, false)
+  if ov_sid then
+    local kp = parent.key_index.kp
+    metric._overflow_suffix = ov_suffix
+    metric._overflow_entry = {
+      sid = ov_sid,
+      sid_bytes = ov_sb,
+      vkey0 = kp .. "V" .. ov_sb .. SLOT_BYTES[0],
+      skey = kp .. "S" .. ov_sb,
+      check_at = 0,
+      lease_until = 0,
+      is_overflow = true,
+    }
+  end
+end
+
 -- Resolves (metric, label_values) -> worker-cached series handle:
---   entry = { sid, sid_bytes, vkey0, skey, check_at }
+--   entry = { sid, sid_bytes, vkey0, skey, check_at, lease_until, is_overflow }
 local function resolve_series(self, label_values)
   local ckey, err = build_worker_cache_key(self, label_values)
   if err then
     return nil, err
   end
 
-  local now = ngx.now()
   local parent = self.parent
-  if now >= parent._del_check_at then
-    parent._del_check_at = now + 0.5
-    local dver = self._dict:get(self._store.del_ver_key) or 0
-    if dver ~= parent._seen_del_ver then
-      parent._seen_del_ver = dver
-      for _, m in pairs(parent.registry) do
-        m.lookup = {}
-        m.lookup_cold = {}
-        m.lookup_size = 0
-      end
+  local store = self._store
+  local dver = self._dict:get(store.del_ver_key) or 0
+  if dver ~= parent._seen_del_ver then
+    parent._seen_del_ver = dver
+    for _, m in pairs(parent.registry) do
+      m.lookup = {}
+      m.lookup_cold = {}
+      m.lookup_size = 0
     end
   end
 
@@ -311,14 +345,27 @@ local function resolve_series(self, label_values)
     end
   end
 
+  local now
   if entry then
-    if self.exptime and self.exptime > 0 and now >= entry.check_at then
-      if self._dict:get(entry.skey) == nil then
-        self.lookup[ckey] = nil
-        self.lookup_cold[ckey] = nil
-        entry = nil
-      else
-        entry.check_at = now + self._alive_check_step
+    if not entry.is_overflow and self.exptime and self.exptime > 0 then
+      now = ngx.now()
+      local guard = math_max(parent.sync_interval * 2, 1)
+      if now >= entry.check_at or (now + guard >= entry.lease_until) then
+        if self._dict:get(entry.skey) == nil then
+          self.lookup[ckey] = nil
+          self.lookup_cold[ckey] = nil
+          entry = nil
+        else
+          if now + guard >= entry.lease_until then
+            local lok, lerr = resty_counter_lib.renew_or_revive_lease(
+              self._dict, entry.sid_bytes, self.exptime, self.max_slot, store.kp)
+            if not lok then
+              return nil, lerr or ERR_MSG_LRU_EVICTION
+            end
+            entry.lease_until = now + self.exptime
+          end
+          entry.check_at = now + self._alive_check_step
+        end
       end
     end
     if entry then
@@ -327,20 +374,25 @@ local function resolve_series(self, label_values)
   end
 
   local label_suffix = format_label_suffix(self.label_names, label_values)
-  local store = self._store
   local sid, sid_bytes, store_err = store:get_or_create(
     self.name, label_suffix, self.max_slot, self.exptime,
     ERR_MSG_LRU_EVICTION, self.max_series, self.typ ~= TYPE_GAUGE)
 
   if not sid then
     if parent.on_full == "overflow" and self._overflow_entry then
-      parent:record_overflow(self.name)
-      return self._overflow_entry, nil
+      if self._dict:get(self._overflow_entry.skey) == nil then
+        ensure_overflow_entry(parent, self)
+      end
+      if self._overflow_entry then
+        parent:record_overflow(self.name)
+        return self._overflow_entry, nil
+      end
     end
     return nil, store_err
   end
 
   local kp = store.kp
+  now = now or ngx.now()
   entry = {
     sid = sid,
     sid_bytes = sid_bytes,
@@ -348,6 +400,9 @@ local function resolve_series(self, label_values)
     skey = kp .. "S" .. sid_bytes,
     check_at = (self.exptime and self.exptime > 0)
                and (now + self._alive_check_step) or 0,
+    lease_until = (self.exptime and self.exptime > 0)
+                  and (now + self.exptime) or 0,
+    is_overflow = false,
   }
 
   if self.lookup_size >= self.lookup_max_size then
@@ -364,58 +419,108 @@ local function resolve_series(self, label_values)
   return entry, nil
 end
 
-local function inc_gauge(self, value, label_values)
-  if value == nil then
-    value = 1
-  end
+local function resolve_live_gauge_entry(self, label_values)
   local entry, err = resolve_series(self, label_values)
   if err then
     self._log_error(err)
     if not entry then
+      return nil
+    end
+  end
+  if self._dict:get(entry.skey) == nil then
+    self.lookup = {}
+    self.lookup_cold = {}
+    self.lookup_size = 0
+    entry, err = resolve_series(self, label_values)
+    if err then
+      self._log_error(err)
+      if not entry then
+        return nil
+      end
+    end
+  end
+  return entry
+end
+
+local function inc_gauge(self, value, label_values)
+  local num
+  if value == nil then
+    num = 1
+  else
+    num = to_finite_number(value)
+    if not num then
+      self._log_error_kv(self.name, value, "Invalid numeric value")
       return
     end
   end
 
-  if self.exptime and self.exptime > 0 then
-    resty_counter_lib.renew_or_revive_lease(
-      self._dict, entry.sid_bytes, self.exptime, 0)
+  local entry = resolve_live_gauge_entry(self, label_values)
+  if not entry then
+    return
   end
 
-  local _, ierr, forcible = self._dict:incr(entry.vkey0, value, 0)
+  if not entry.is_overflow and self.exptime and self.exptime > 0 then
+    local lok, lerr = resty_counter_lib.renew_or_revive_lease(
+      self._dict, entry.sid_bytes, self.exptime, 0, self._store.kp)
+    if not lok then
+      self._log_error_kv(self.name, num, lerr or ERR_MSG_LRU_EVICTION)
+      return
+    end
+    entry.lease_until = ngx.now() + self.exptime
+  end
+
+  local _, ierr, forcible = self._dict:incr(entry.vkey0, num, 0)
   if ierr or forcible then
-    self._log_error_kv(self.name, value, ierr or ERR_MSG_LRU_EVICTION)
+    self._log_error_kv(self.name, num, ierr or ERR_MSG_LRU_EVICTION)
   end
 end
 
 local function set_gauge(self, value, label_values)
-  if not value then
+  if value == nil then
     self._log_error("No value passed for " .. self.name)
     return
   end
+  local num = to_finite_number(value)
+  if not num then
+    self._log_error_kv(self.name, value, "Invalid numeric value")
+    return
+  end
 
-  local entry, err = resolve_series(self, label_values)
-  if err then
-    self._log_error(err)
-    if not entry then
+  local entry = resolve_live_gauge_entry(self, label_values)
+  if not entry then
+    return
+  end
+
+  if not entry.is_overflow and self.exptime and self.exptime > 0 then
+    local lok, lerr = resty_counter_lib.renew_or_revive_lease(
+      self._dict, entry.sid_bytes, self.exptime, 0, self._store.kp)
+    if not lok then
+      self._log_error_kv(self.name, num, lerr or ERR_MSG_LRU_EVICTION)
       return
     end
+    entry.lease_until = ngx.now() + self.exptime
   end
 
-  if self.exptime and self.exptime > 0 then
-    resty_counter_lib.renew_or_revive_lease(
-      self._dict, entry.sid_bytes, self.exptime, 0)
-  end
-
-  local _, serr, forcible = self._dict:set(entry.vkey0, value)
+  local _, serr, forcible = self._dict:set(entry.vkey0, num)
   if serr or forcible then
-    self._log_error_kv(self.name, value, serr or ERR_MSG_LRU_EVICTION)
+    self._log_error_kv(self.name, num, serr or ERR_MSG_LRU_EVICTION)
   end
 end
 
 local function inc_counter(self, value, label_values)
-  if value and value < 0 then
-    self._log_error_kv(self.name, value, "Value should not be negative")
-    return
+  local num
+  if value == nil then
+    num = 1
+  else
+    num = to_finite_number(value)
+    if not num then
+      self._log_error_kv(self.name, value, "Invalid numeric value")
+      return
+    end
+    if num < 0 then
+      self._log_error_kv(self.name, num, "Value should not be negative")
+      return
+    end
   end
 
   if self.is_error_metric and self.label_count == 0 then
@@ -430,7 +535,7 @@ local function inc_counter(self, value, label_values)
       return
     end
     self._counter = c
-    c:incr(self.name, value, self.exptime)
+    c:incr(self.name, num, self.exptime)
     return
   end
 
@@ -452,17 +557,22 @@ local function inc_counter(self, value, label_values)
     self._counter = c
   end
 
-  if self.exptime and self.exptime > 0 then
-    c:touch_lease(entry.sid, self.exptime, 0, entry.sid_bytes)
+  if not entry.is_overflow and self.exptime and self.exptime > 0 then
+    c:touch_lease(entry.sid, self.exptime, entry.sid_bytes)
   end
-  c:incr_slot(entry.sid, 0, value, entry.sid_bytes)
+  c:incr_slot(entry.sid, 0, num, entry.sid_bytes)
 end
 
 -- Single-bucket histogram observation: O(log B) binary search + 2 integer-keyed
 -- slot increments (_sum and 1 discrete bucket).
 local function observe_histogram(self, value, label_values)
-  if not value then
+  if value == nil then
     self._log_error("No value passed for " .. self.name)
+    return
+  end
+  local num = to_finite_number(value)
+  if not num then
+    self._log_error_kv(self.name, value, "Invalid numeric value")
     return
   end
 
@@ -484,15 +594,15 @@ local function observe_histogram(self, value, label_values)
     self._counter = c
   end
 
-  if self.exptime and self.exptime > 0 then
-    c:touch_lease(entry.sid, self.exptime, self.max_slot, entry.sid_bytes)
+  if not entry.is_overflow and self.exptime and self.exptime > 0 then
+    c:touch_lease(entry.sid, self.exptime, entry.sid_bytes)
   end
 
   local buckets = self.buckets
   local lo, hi = 1, self.bucket_count
   while lo <= hi do
     local mid = math_floor((lo + hi) * 0.5)
-    if value <= buckets[mid] then
+    if num <= buckets[mid] then
       hi = mid - 1
     else
       lo = mid + 1
@@ -501,7 +611,7 @@ local function observe_histogram(self, value, label_values)
 
   local sid = entry.sid
   local sid_bytes = entry.sid_bytes
-  c:incr_slot(sid, 0, value, sid_bytes)
+  c:incr_slot(sid, 0, num, sid_bytes)
   c:incr_slot(sid, lo, 1, sid_bytes)
 end
 
@@ -530,6 +640,9 @@ local function del_metric_series(self, label_values)
   local label_suffix = format_label_suffix(self.label_names, label_values)
   local rerr = self._store:remove_series(
     self.name, label_suffix, ERR_MSG_LRU_EVICTION, true)
+  if self._overflow_suffix and label_suffix == self._overflow_suffix then
+    ensure_overflow_entry(self.parent, self)
+  end
   self.parent._seen_del_ver = self._dict:get(self._store.del_ver_key) or 0
   if rerr then
     self._log_error(rerr)
@@ -548,7 +661,13 @@ local function reset_metric(self)
     end
   end
 
-  self._store:remove_metric(self.name)
+  local rerr = self._store:remove_metric(self.name)
+  if rerr then
+    self._log_error(rerr)
+  end
+  if self.parent.on_full == "overflow" and self.label_count > 0 then
+    ensure_overflow_entry(self.parent, self)
+  end
   self.parent._seen_del_ver = self._dict:get(self._store.del_ver_key) or 0
   self.lookup = {}
   self.lookup_cold = {}
@@ -587,10 +706,23 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
   local b_list, b_count, max_slot, le_suffixes
   if typ == TYPE_HISTOGRAM then
     b_list = buckets or DEFAULT_BUCKETS
+    if type(b_list) ~= "table" then
+      self:log_error("Invalid bucket boundaries in " .. name)
+      return
+    end
     b_count = #b_list
     if b_count == 0 or b_count > 254 then
       self:log_error("Invalid bucket count in " .. name)
       return
+    end
+    local prev
+    for _, b in ipairs(b_list) do
+      if type(b) ~= "number" or b ~= b or math_abs(b) == math_huge
+          or (prev and b <= prev) then
+        self:log_error("Invalid bucket boundaries in " .. name)
+        return
+      end
+      prev = b
     end
     max_slot = b_count + 1
     le_suffixes = construct_le_suffixes(b_list)
@@ -641,25 +773,7 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
     self.key_index:put_metric_meta(name, typ, help, le_suffixes)
   end
 
-  if self.on_full == "overflow" and metric.label_count > 0 then
-    local ov_labels = {}
-    for i = 1, metric.label_count do
-      ov_labels[i] = "__overflow__"
-    end
-    local ov_suffix = format_label_suffix(label_names, ov_labels)
-    local ov_sid, ov_sb = self.key_index:get_or_create(
-      name, ov_suffix, max_slot, nil, ERR_MSG_LRU_EVICTION, nil, typ ~= TYPE_GAUGE)
-    if ov_sid then
-      local kp = self.key_index.kp
-      metric._overflow_entry = {
-        sid = ov_sid,
-        sid_bytes = ov_sb,
-        vkey0 = kp .. "V" .. ov_sb .. SLOT_BYTES[0],
-        skey = kp .. "S" .. ov_sb,
-        check_at = 0,
-      }
-    end
-  end
+  ensure_overflow_entry(self, metric)
 
   self.registry[name] = metric
   self.metric_order[#self.metric_order + 1] = name
@@ -718,7 +832,6 @@ function Prometheus.init(dict_name, options_or_prefix)
     self.remove_expired_keys_interval, self.auto_flush_expired,
     watermark_free_ratio, on_full_callback)
   self._seen_del_ver = self.dict:get(self.key_index.del_ver_key) or 0
-  self._del_check_at = ngx.now() + 0.5
 
   self.initialized = true
 
@@ -744,11 +857,12 @@ function Prometheus:init_worker(sync_interval)
   end
   self.sync_interval = sync_interval or DEFAULT_SYNC_INTERVAL
   local counter_instance, err = resty_counter_lib.new(
-    self.dict_name, self.sync_interval, self.error_metric_name)
+    self.dict_name, self.sync_interval, self.error_metric_name, self.key_index.kp)
   if err then
     error(err, 2)
   end
   self._counter = counter_instance
+  self.key_index:start_timer()
 end
 
 function Prometheus:counter(name, help, label_names, exptime)
@@ -877,9 +991,11 @@ local function emit_metric_family(self, m, series_list, output, out_n)
       local vprefix = kp .. "V" .. item.sid_bytes
       local cum = 0
       for b = 1, b_count + 1 do
-        local cnt = dict:get(vprefix .. SLOT_BYTES[b])
+        local cnt, berr = dict:get(vprefix .. SLOT_BYTES[b])
         if cnt then
           cum = cum + cnt
+        elseif type(berr) == "string" then
+          self:log_error("Error getting '", m.name .. item.lsuf, "': ", berr)
         end
         cum_scratch[b] = cum
       end
@@ -911,13 +1027,16 @@ local function emit_metric_family(self, m, series_list, output, out_n)
         out_n = out_n + 1
         output[out_n] = bpref .. 'le="+Inf"} ' .. tostring(cum) .. "\n"
 
-        local sum_val = dict:get(vprefix .. SLOT_BYTES[0]) or 0
+        local sum_val, serr = dict:get(vprefix .. SLOT_BYTES[0])
+        if sum_val == nil and type(serr) == "string" then
+          self:log_error("Error getting '", m.name .. "_sum" .. lsuf, "': ", serr)
+        end
         out_n = out_n + 1
         output[out_n] = full_mname .. "_count" .. lsuf .. " "
                         .. tostring(cum) .. "\n"
         out_n = out_n + 1
         output[out_n] = full_mname .. "_sum" .. lsuf .. " "
-                        .. tostring(sum_val) .. "\n"
+                        .. tostring(sum_val or 0) .. "\n"
       end
     end
   else
@@ -987,8 +1106,9 @@ function Prometheus:metric_data(options)
   local encode_u48 = resty_counter_lib.encode_u48
   local unpack_srecord = series_store_lib.unpack_srecord
 
-  local max_pos = dict:get(store.max_pos_key) or 0
+  local max_pos = store:get_max_pos()
   local grouped = {}
+  local grouped_max_slot = {}
   local peer_names = nil
   local seen_sid = {}
 
@@ -1000,7 +1120,7 @@ function Prometheus:metric_data(options)
       local sid_bytes = encode_u48(sid)
       local sval = dict:get(kp .. "S" .. sid_bytes)
       if sval then
-        local _, _, has_exp, mname, lsuf = unpack_srecord(sval)
+        local _, max_slot, has_exp, mname, lsuf = unpack_srecord(sval)
         if mname ~= self.error_metric_name then
           if not has_exp or dict:get(kp .. "L" .. sid_bytes) ~= nil then
             if not label_filter or matches_label_filter(lsuf, label_filter) then
@@ -1008,12 +1128,15 @@ function Prometheus:metric_data(options)
               if not list then
                 list = {}
                 grouped[mname] = list
+                grouped_max_slot[mname] = max_slot
                 if not self.registry[mname] then
                   if not peer_names then
                     peer_names = {}
                   end
                   peer_names[#peer_names + 1] = mname
                 end
+              elseif max_slot > (grouped_max_slot[mname] or 0) then
+                grouped_max_slot[mname] = max_slot
               end
               list[#list + 1] = { sid_bytes = sid_bytes, lsuf = lsuf }
             end
@@ -1028,24 +1151,7 @@ function Prometheus:metric_data(options)
   local prefix = self.prefix
 
   for _, mname in ipairs(self.metric_order) do
-    if mname == self.error_metric_name then
-      if not label_filter or matches_label_filter(error_name, label_filter) then
-        local err_val, gerr = dict:get(self.error_metric_name)
-        if err_val ~= nil then
-          local em = self.registry[mname]
-          if em and em.help then
-            out_n = out_n + 1
-            output[out_n] = "# HELP " .. prefix .. mname .. " " .. em.help .. "\n"
-          end
-          out_n = out_n + 1
-          output[out_n] = "# TYPE " .. prefix .. mname .. " counter\n"
-          out_n = out_n + 1
-          output[out_n] = prefix .. error_name .. " " .. tostring(err_val) .. "\n"
-        elseif type(gerr) == "string" then
-          self:log_error("Error getting '", mname, "': ", gerr)
-        end
-      end
-    else
+    if mname ~= self.error_metric_name then
       local series_list = grouped[mname]
       local m = self.registry[mname]
       if series_list and m then
@@ -1063,11 +1169,36 @@ function Prometheus:metric_data(options)
         meta = store:get_metric_meta(mname)
         if meta then
           self.peer_meta_cache[mname] = meta
-        else
-          meta = { name = mname, typ = nil, help = nil }
         end
       end
-      out_n = emit_metric_family(self, meta, grouped[mname], output, out_n)
+      if meta then
+        out_n = emit_metric_family(self, meta, grouped[mname], output, out_n)
+      elseif (grouped_max_slot[mname] or 0) > 0 then
+        self:log_error("Missing histogram metadata for peer metric '", mname, "'")
+      else
+        out_n = emit_metric_family(
+          self, { name = mname, typ = nil, help = nil }, grouped[mname], output, out_n)
+      end
+    end
+  end
+
+  -- Emit the built-in error metric last so any read errors encountered during
+  -- this scrape are reflected in the same exposition snapshot.
+  if not label_filter or matches_label_filter(error_name, label_filter) then
+    local err_val, gerr = dict:get(self.error_metric_name)
+    if err_val ~= nil then
+      local em = self.registry[self.error_metric_name]
+      if em and em.help then
+        out_n = out_n + 1
+        output[out_n] = "# HELP " .. prefix .. self.error_metric_name
+                        .. " " .. em.help .. "\n"
+      end
+      out_n = out_n + 1
+      output[out_n] = "# TYPE " .. prefix .. self.error_metric_name .. " counter\n"
+      out_n = out_n + 1
+      output[out_n] = prefix .. error_name .. " " .. tostring(err_val) .. "\n"
+    elseif type(gerr) == "string" then
+      self:log_error("Error getting '", self.error_metric_name, "': ", gerr)
     end
   end
 
