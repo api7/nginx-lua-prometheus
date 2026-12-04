@@ -182,4 +182,33 @@ assert(not data:find('writer_only{instance_id="old"}', 1, true))
 assert(data:find('writer_only_hist_bucket{instance_id="new",le="0.1"} 1\n', 1, true))
 assert(not data:find('writer_only_hist_bucket{instance_id="old"', 1, true))
 assert(data:find("\ntail 1\n", 1, true))
+
+-- Real multi-process OS worker revival isolation and cross-worker del() invalidation.
+if xw_revive_prom and ngx.worker.count and ngx.worker.count() >= 2 then
+  local xw_ctl = ngx.shared.xworker_metrics
+  local function run_on_worker(wid, cmd)
+    xw_ctl:delete("xw_ack_w" .. wid)
+    assert(xw_ctl:set("xw_cmd_w" .. wid, cmd))
+    for _ = 1, 200 do
+      local pid = xw_ctl:get("xw_ack_w" .. wid)
+      if pid then return pid end
+      ngx.sleep(0.01)
+    end
+    error("timed out waiting for worker " .. wid .. " cmd " .. cmd)
+  end
+  local pid0 = run_on_worker(0, "w0_seed_and_buffer")
+  ngx.sleep(0.25)
+  local pid1 = run_on_worker(1, "w1_revive")
+  assert(pid0 ~= pid1, "expected distinct OS worker PIDs")
+  run_on_worker(0, "w0_flush_stale")
+  run_on_worker(1, "w1_del")
+  run_on_worker(0, "w0_recreate")
+  local xw_out = table.concat(xw_revive_prom:metric_data())
+  local xw_del_out = table.concat(xw_del_prom:metric_data())
+  assert(xw_out:find('xw_revive_total{k="api"} 1\n', 1, true),
+         "real cross-worker revival failed to drop stale buffered increment: " .. xw_out)
+  assert(xw_del_out:find('xw_del_total{k="x"} 3\n', 1, true),
+         "real cross-worker del() failed to invalidate peer lookup cache: " .. xw_del_out)
+end
+
 ngx.say("ok")

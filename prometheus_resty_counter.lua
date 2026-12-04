@@ -6,6 +6,8 @@ local pcall = pcall
 local setmetatable = setmetatable
 local tonumber = tonumber
 local math_floor = math.floor
+local math_huge = math.huge
+local string_byte = string.byte
 local string_char = string.char
 local string_sub = string.sub
 
@@ -91,15 +93,17 @@ local function sync(_, self)
   local leases = self.leases
   for sid, exptime in pairs(leases) do
     local sb = cache_sid_bytes(st, sid, nil)
-    local alive = dict:get(kp .. "S" .. sb) ~= nil
-    alive_sids[sid] = alive
-    if alive and dict:get(kp .. "L" .. sb) ~= nil then
+    local alive = false
+    if dict:get(kp .. "S" .. sb) ~= nil and dict:get(kp .. "L" .. sb) ~= nil then
       local eok, eerr = dict:expire(kp .. "L" .. sb, exptime)
-      if not eok and eerr ~= "not found" then
+      if eok then
+        alive = true
+      elseif eerr ~= "not found" then
         ngx.log(ngx.ERR, "error renewing lease in shdict: ", eerr)
         ok = false
       end
     end
+    alive_sids[sid] = alive
   end
   clear_tab(leases)
 
@@ -111,7 +115,14 @@ local function sync(_, self)
     local sb = cache_sid_bytes(st, sid, nil)
     local alive = alive_sids[sid]
     if alive == nil then
-      alive = dict:get(kp .. "S" .. sb) ~= nil
+      local sval = dict:get(kp .. "S" .. sb)
+      if sval == nil then
+        alive = false
+      elseif string_byte(sval, 8) == 1 then
+        alive = dict:get(kp .. "L" .. sb) ~= nil
+      else
+        alive = true
+      end
       alive_sids[sid] = alive
     end
     if alive then
@@ -203,7 +214,8 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp)
 
   if sync_interval then
     sync_interval = tonumber(sync_interval)
-    if not sync_interval or sync_interval <= 0 then
+    if not sync_interval or sync_interval ~= sync_interval
+        or sync_interval <= 0 or sync_interval == math_huge then
       error("expect sync_interval to be a positive number", 2)
     end
     if not timer_started[shdict_name] then

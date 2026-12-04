@@ -1532,6 +1532,70 @@ function TestPrometheus:testCrossWorkerRevivalIsolationOverflowUTF8AndLockTimeou
   luaunit.assertTrue(sleeps >= 45 and sleeps <= 55)
 end
 
+function TestPrometheus.testWatermarkFlushCooldownOverflowFilterAndKeyIndexDefaults()
+  -- 1. Watermark flush_expired cooldown prevents per-request scan when has_exp is set
+  local d = setmetatable({cap_bytes = 1048576, free_bytes = 1048576}, SimpleDict)
+  local flushes = 0
+  d.flush_expired = function(sd, n)
+    flushes = flushes + 1
+    return SimpleDict.flush_expired(sd, n)
+  end
+  ngx.shared.wm_cd_metrics = d
+  local p = require("prometheus").init("wm_cd_metrics", {
+    watermark_free_ratio = 0.1,
+    on_full = "overflow",
+  })
+  local c_exp = p:counter("wm_exp_c", "Expiring", {"k"}, 1)
+  c_exp:inc(1, {"live"})
+  d.free_bytes = 100 -- below 10% watermark while v2_has_expiring is true
+  for i = 1, 50 do
+    c_exp:inc(1, {"flood_" .. i})
+  end
+  luaunit.assertEquals(flushes, 1)
+
+  -- 2. Non-capacity error (oversized key) must NOT route into __overflow__
+  p._counter:sync()
+  local ov_before = parse_samples(p)['wm_exp_c{k="__overflow__"}']
+  c_exp:inc(1, {string.rep("z", 70000)})
+  p._counter:sync()
+  luaunit.assertEquals(parse_samples(p)['wm_exp_c{k="__overflow__"}'], ov_before)
+
+  -- 3. sync() must not write dead bucket slots after lease expires
+  d.free_bytes = 1048576
+  local h_exp = p:histogram("dead_sync_h", "Dead sync", {"k"}, {1, 10}, 1)
+  h_exp:observe(5, {"dead"})
+  sleep(2)
+  local incr_calls = 0
+  local orig_incr = d.incr
+  d.incr = function(sd, k, v, init)
+    if k ~= "nginx_metric_errors_total" then
+      incr_calls = incr_calls + 1
+    end
+    return orig_incr(sd, k, v, init)
+  end
+  p._counter:sync()
+  d.incr = orig_incr
+  luaunit.assertEquals(incr_calls, 0)
+
+  -- 4. KeyIndex:add without err_msg_lru_eviction still returns non-nil error on full
+  d.free_bytes = 100
+  d:delete("__ngx_prom__v2_wm_flush")
+  local ki = require("prometheus_keys").new(d, "_ki_def_", 0, false, 0.1)
+  luaunit.assertEquals(ki:add("k_fail"), "lru eviction")
+  ngx.shared.wm_cd_metrics = nil
+
+  -- 5. init_worker() without args preserves sync_interval passed in init_by_lua
+  ngx.shared.si_metrics = setmetatable({}, SimpleDict)
+  local orig_phase = ngx.get_phase
+  ngx.get_phase = function() return "init" end
+  local p_si = require("prometheus").init("si_metrics", {sync_interval = 5})
+  ngx.get_phase = function() return "init_worker" end
+  p_si:init_worker()
+  ngx.get_phase = orig_phase
+  luaunit.assertEquals(p_si.sync_interval, 5)
+  ngx.shared.si_metrics = nil
+end
+
 TestKeyIndex = {}
 function TestKeyIndex:setUp()
   self.dict = setmetatable({}, SimpleDict)

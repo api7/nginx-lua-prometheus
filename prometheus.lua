@@ -356,6 +356,15 @@ local function ensure_overflow_entry(parent, metric)
   end
 end
 
+local function is_capacity_error(err)
+  return err == "metric_max_series_exceeded"
+    or err == ERR_MSG_LRU_EVICTION
+    or err == "no memory"
+    or err == "lru eviction"
+    or (type(err) == "string"
+        and string_find(err, ERR_MSG_LRU_EVICTION, 1, true) == 1)
+end
+
 -- Resolves (metric, label_values) -> worker-cached series handle:
 --   entry = { sid, sid_bytes, vkey0, skey, check_at, lease_until, is_overflow }
 local function resolve_series(self, label_values)
@@ -478,7 +487,8 @@ local function resolve_series(self, label_values)
   end
 
   if not sid then
-    if parent.on_full == "overflow" and self.label_count > 0 then
+    if parent.on_full == "overflow" and self.label_count > 0
+        and is_capacity_error(store_err) then
       if not self._overflow_entry or self._dict:get(self._overflow_entry.skey) == nil then
         ensure_overflow_entry(parent, self)
       end
@@ -947,7 +957,7 @@ function Prometheus:init_worker(sync_interval)
       "Instead, call Prometheus:init() in the init_worker_by_lua_block")
     return
   end
-  self.sync_interval = sync_interval or DEFAULT_SYNC_INTERVAL
+  self.sync_interval = sync_interval or self.sync_interval or DEFAULT_SYNC_INTERVAL
   local counter_instance, err = resty_counter_lib.new(
     self.dict_name, self.sync_interval, self.error_metric_name, self.key_index.kp)
   if err then

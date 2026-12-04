@@ -212,6 +212,7 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     return
   end
   local set_fn = dict.safe_set or dict.set
+  local wipe_old = false
   local cutoff_sid
   local locked = acquire_lock(self, 2)
   if locked then
@@ -232,7 +233,8 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
         end
       end
       if shape_changed then
-        cutoff_sid = dict:get(self.next_sid_key) or 0
+        wipe_old = true
+        cutoff_sid = dict:get(self.next_sid_key)
       end
     end
     set_fn(dict, mkey, buf)
@@ -240,7 +242,7 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   else
     set_fn(dict, mkey, buf)
   end
-  if cutoff_sid and cutoff_sid > 0 then
+  if wipe_old then
     self:remove_metric(metric_name, cutoff_sid)
   end
 end
@@ -310,6 +312,8 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
   self.has_exp_key = prefix .. "v2_has_expiring"
   self.del_ver_key = prefix .. "v2_del_ver"
   self.flush_marker = prefix .. "flush_expired"
+  self.wm_flush_key = prefix .. "v2_wm_flush"
+  self.wm_flush_cooldown_until = 0
   self.on_full_callback = on_full_callback
   self.known_next_sid = shared_dict:get(self.next_sid_key) or 0
   self.known_max_pos = shared_dict:get(self.max_pos_key) or 0
@@ -547,6 +551,9 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
   local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
   local ok_d, err_d, f_d = set_fn(dict, dkey, new_sid)
   if f_d or not ok_d then
+    if ok_d then
+      set_fn(dict, dkey, sid)
+    end
     if do_prealloc then
       dict:delete(vkey0)
     end
@@ -560,6 +567,9 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
   local pkey = kp .. "P" .. pos_bytes
   local ok_p, err_p, f_p = set_fn(dict, pkey, new_sid)
   if f_p or not ok_p then
+    if ok_p then
+      set_fn(dict, pkey, sid)
+    end
     set_fn(dict, dkey, sid)
     if do_prealloc then
       dict:delete(vkey0)
@@ -670,6 +680,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     return nil, nil, "Series key exceeds maximum 65535-byte shared_dict key length", false
   end
 
+  local full_err_msg = err_msg_lru_eviction or "lru eviction"
   local sid = dict:get(dkey)
   if sid then
     local sid_bytes = encode_u48(sid)
@@ -681,7 +692,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
         return nsid or sid, nsb or sid_bytes, nil, rev
       end
       if lerr ~= "reclaimed" then
-        return nil, nil, lerr or err_msg_lru_eviction, false
+        return nil, nil, lerr or full_err_msg, false
       end
     elseif dict:get(kp .. "S" .. sid_bytes) ~= nil then
       return sid, sid_bytes, nil, false
@@ -690,9 +701,9 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
 
   local function notify_full()
     if self.on_full_callback then
-      pcall(self.on_full_callback, err_msg_lru_eviction)
+      pcall(self.on_full_callback, full_err_msg)
     end
-    return err_msg_lru_eviction
+    return full_err_msg
   end
 
   -- Unlocked fast-path checks before contending on v2_idx_lock
@@ -704,9 +715,16 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
   end
 
   if not bypass_watermark and self.watermark_bytes > 0 and dict.free_space
-      and dict:free_space() < self.watermark_bytes
-      and not (self.auto_flush_expired and dict:get(self.has_exp_key)) then
-    return nil, nil, notify_full()
+      and dict:free_space() < self.watermark_bytes then
+    local now = ngx.now and ngx.now() or 0
+    local can_try_flush = self.auto_flush_expired
+      and dict.flush_expired ~= nil
+      and dict:get(self.has_exp_key) == true
+      and now >= self.wm_flush_cooldown_until
+      and dict:get(self.wm_flush_key) == nil
+    if not can_try_flush then
+      return nil, nil, notify_full()
+    end
   end
 
   local locked, lock_err = acquire_lock(self)
@@ -727,7 +745,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
       end
       if lerr ~= "reclaimed" then
         release_lock(self)
-        return nil, nil, lerr or err_msg_lru_eviction, false
+        return nil, nil, lerr or full_err_msg, false
       end
       dict:delete(dkey)
     elseif dict:get(kp .. "S" .. sid_bytes) ~= nil then
@@ -748,10 +766,18 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
 
   if not bypass_watermark and self.watermark_bytes > 0 and dict.free_space then
     if dict:free_space() < self.watermark_bytes then
-      if self.auto_flush_expired and dict.flush_expired then
+      local now = ngx.now and ngx.now() or 0
+      if self.auto_flush_expired and dict.flush_expired
+          and dict:get(self.has_exp_key) == true
+          and now >= self.wm_flush_cooldown_until
+          and dict:get(self.wm_flush_key) == nil then
         dict:flush_expired(256)
       end
       if dict:free_space() < self.watermark_bytes then
+        self.wm_flush_cooldown_until = now + 1
+        if dict.safe_add then
+          dict:safe_add(self.wm_flush_key, true, 1)
+        end
         release_lock(self)
         return nil, nil, notify_full()
       end
@@ -929,7 +955,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
   release_lock(self)
 
   if f1 or f2 or f3 or f4 or f5 or f6 or f7 then
-    local full_err = (err_msg_lru_eviction or "lru eviction")
+    local full_err = full_err_msg
       .. "; key index: add series: " .. metric_name .. label_suffix
     if self.on_full_callback then
       pcall(self.on_full_callback, full_err)
@@ -1050,7 +1076,7 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
 
   local locked, lock_err = acquire_lock(self)
   if not locked then
-    return lock_err or err_msg_lru_eviction
+    return lock_err or err_msg_lru_eviction or "lock timeout"
   end
 
   local cur_dsid = dict:get(dkey)
@@ -1071,7 +1097,7 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
   local _, verr, forcible = bump_del_ver(self)
   release_lock(self)
   if verr or forcible then
-    return verr or err_msg_lru_eviction
+    return verr or err_msg_lru_eviction or "lru eviction"
   end
   return nil
 end
