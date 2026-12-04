@@ -234,8 +234,8 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp, safe_write)
     }
     state_by_dict[shdict_name] = st
     timer_started[shdict_name] = nil
-  elseif safe_write ~= nil then
-    st.safe_write = (safe_write ~= false)
+  elseif safe_write then
+    st.safe_write = true
   end
 
   local self = setmetatable({

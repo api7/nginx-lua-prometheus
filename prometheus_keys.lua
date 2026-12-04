@@ -197,8 +197,8 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   if warm_only and existing ~= nil then
     return
   end
-  local has_help = help ~= nil and 1 or 0
-  local hstr = help ~= nil and tostring(help) or ""
+  local has_help = (help ~= nil and help ~= false) and 1 or 0
+  local hstr = has_help == 1 and tostring(help) or ""
   if #hstr > MAX_SHDICT_KEY_LEN then
     hstr = string_sub(hstr, 1, MAX_SHDICT_KEY_LEN)
   end
@@ -242,14 +242,17 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
       end
     end
   end
+  local wrote_meta, meta_err = set_fn(dict, mkey, buf)
   release_lock(self)
   if wipe_old then
     self:remove_metric(metric_name, cutoff_sid)
-  end
-  local locked2 = acquire_lock(self, 2)
-  set_fn(dict, mkey, buf)
-  if locked2 then
-    release_lock(self)
+    if not wrote_meta and meta_err == "no memory" then
+      local locked2 = acquire_lock(self, 2)
+      if locked2 then
+        set_fn(dict, mkey, buf)
+        release_lock(self)
+      end
+    end
   end
 end
 
@@ -356,8 +359,11 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
       if shared_dict:get(self.schema_key) ~= 2 then
         local is_v2 = shared_dict:get(self.next_sid_key) ~= nil
           or shared_dict:get(self.max_pos_key) ~= nil
-        if not is_v2 and shared_dict:get(prefix .. "key_count") ~= nil
-            and shared_dict.flush_all then
+        local has_v1 = shared_dict:get(prefix .. "key_count") ~= nil
+          or shared_dict:get(prefix .. "generation") ~= nil
+          or shared_dict:get(prefix .. "delete_count") ~= nil
+          or shared_dict:get(prefix .. "key_1") ~= nil
+        if not is_v2 and has_v1 and shared_dict.flush_all then
           shared_dict:flush_all()
           shared_dict:set(self.lock_key, true, 5)
           shared_dict:set(self.schema_key, 2)

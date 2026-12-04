@@ -1774,11 +1774,38 @@ function TestPrometheus.testExptimeTransitionsRevivalOOMAndInitOptionValidation(
   w_new._counter:sync()
   luaunit.assertEquals(parse_samples(w_new)['p2e_tx_c{k="s"}'], 9)
 
-  -- 6. Invalid metric_name / label_names / exptime log safely without throwing
+  -- 6. Invalid metric_name / label_names / exptime / sparse arrays / help escaping
   w_new:counter(nil)
   w_new:counter("bad_ln_c", "Bad", "not_table")
   w_new:counter("bad_exp_c", "Bad", nil, 0 / 0)
-  luaunit.assertTrue(parse_samples(w_new)["nginx_metric_errors_total"] >= 3)
+  w_new:counter("bad_sparse_ln", "Bad", {"ok", nil, "le"})
+  w_new:histogram("bad_sparse_b", "Bad", nil, {1, nil, 10})
+  w_new:counter("bad_help_type", true)
+  local c_help = w_new:counter("esc_help_c", "line1\ninjected\\tail")
+  c_help:inc(1)
+  w_new._counter:sync()
+  local hout = table.concat(w_new:metric_data())
+  luaunit.assertStrContains(hout, "# HELP esc_help_c line1\\ninjected\\\\tail\n")
+  luaunit.assertTrue(parse_samples(w_new)["nginx_metric_errors_total"] >= 6)
+
+  -- 7. Invalid prefix / error_metric_name / on_full_callback fail fast on init,
+  --    and inc() before init_worker() does not preallocate phantom 0 samples.
+  luaunit.assertErrorMsgContains("Invalid error_metric_name", function()
+    require("prometheus").init("ttl_tx_metrics", {error_metric_name = "__ngx_prom__schema_ver"})
+  end)
+  luaunit.assertErrorMsgContains("Invalid prefix", function()
+    require("prometheus").init("ttl_tx_metrics", {prefix = "bad\nprefix_"})
+  end)
+  luaunit.assertErrorMsgContains("on_full_callback", function()
+    require("prometheus").init("ttl_tx_metrics", {on_full_callback = "not_fn"})
+  end)
+  local orig_phase = ngx.get_phase
+  ngx.get_phase = function() return "init" end
+  local p_pre = require("prometheus").init("ttl_tx_metrics")
+  ngx.get_phase = orig_phase
+  local c_pre = p_pre:counter("pre_init_worker_c", "Pre init_worker")
+  c_pre:inc(5)
+  luaunit.assertNil(parse_samples(w_new)["pre_init_worker_c"])
 
   ngx.now = orig_now
   ngx.shared.ttl_tx_metrics = nil

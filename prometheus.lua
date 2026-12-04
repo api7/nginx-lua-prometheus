@@ -205,6 +205,20 @@ local function full_metric_name(name, label_names, label_values)
   return name .. format_label_suffix(label_names, label_values)
 end
 
+local function sanitize_help(help)
+  if help == nil or help == false then
+    return nil, nil
+  end
+  if type(help) ~= "string" then
+    return nil, "Metric help must be a string"
+  end
+  local valid_help = sanitize_and_escape_label(help)
+  if string_find(valid_help, '\\"', 1, true) then
+    valid_help = valid_help:gsub('\\"', '"')
+  end
+  return valid_help, nil
+end
+
 local function check_metric_and_label_names(metric_name, label_names)
   if type(metric_name) ~= "string" then
     return "Metric name must be a string"
@@ -215,17 +229,26 @@ local function check_metric_and_label_names(metric_name, label_names)
   if metric_name:find(KEY_INDEX_PREFIX) == 1 then
     return "Prefix '" .. KEY_INDEX_PREFIX .. "' is reserved for internal purposes"
   end
-  if label_names ~= nil and type(label_names) ~= "table" then
-    return "Metric '" .. metric_name .. "' label_names must be a table"
-  end
-  for _, label_name in ipairs(label_names or {}) do
-    if label_name == "le" then
-      return "Invalid label name 'le' in " .. metric_name
+  if label_names ~= nil then
+    if type(label_names) ~= "table" then
+      return "Metric '" .. metric_name .. "' label_names must be a table"
     end
-    if type(label_name) ~= "string"
-        or not label_name:match("^[a-zA-Z_][a-zA-Z0-9_]*$") then
-      return "Metric '" .. metric_name .. "' label name '" .. tostring(label_name) ..
-             "' is invalid"
+    local n = #label_names
+    for i = 1, n do
+      local label_name = label_names[i]
+      if label_name == "le" then
+        return "Invalid label name 'le' in " .. metric_name
+      end
+      if type(label_name) ~= "string"
+          or not label_name:match("^[a-zA-Z_][a-zA-Z0-9_]*$") then
+        return "Metric '" .. metric_name .. "' label name '" .. tostring(label_name) ..
+               "' is invalid"
+      end
+    end
+    for k in pairs(label_names) do
+      if type(k) ~= "number" or k < 1 or k > n or k ~= math_floor(k) then
+        return "Metric '" .. metric_name .. "' label_names must be a dense array"
+      end
     end
   end
 end
@@ -678,18 +701,22 @@ local function inc_counter(self, value, label_values)
     end
   end
 
+  local c = self._counter
+  if not c then
+    c = self.parent._counter
+    if not c then
+      self._log_error(ERR_MSG_COUNTER_NOT_INITIALIZED)
+      return
+    end
+    self._counter = c
+  end
+
   if self.is_error_metric and self.label_count == 0 then
     local _, err = build_worker_cache_key(self, label_values)
     if err then
       self._log_error(err)
       return
     end
-    local c = self._counter or self.parent._counter
-    if not c then
-      self._log_error(ERR_MSG_COUNTER_NOT_INITIALIZED)
-      return
-    end
-    self._counter = c
     c:incr(self.name, num, self.exptime)
     return
   end
@@ -700,16 +727,6 @@ local function inc_counter(self, value, label_values)
     if not entry then
       return
     end
-  end
-
-  local c = self._counter
-  if not c then
-    c = self.parent._counter
-    if not c then
-      self._log_error(ERR_MSG_COUNTER_NOT_INITIALIZED)
-      return
-    end
-    self._counter = c
   end
 
   if not entry.is_overflow and self.exptime and self.exptime > 0 then
@@ -731,14 +748,6 @@ local function observe_histogram(self, value, label_values)
     return
   end
 
-  local entry, err = resolve_series(self, label_values)
-  if err then
-    self._log_error(err)
-    if not entry then
-      return
-    end
-  end
-
   local c = self._counter
   if not c then
     c = self.parent._counter
@@ -747,6 +756,14 @@ local function observe_histogram(self, value, label_values)
       return
     end
     self._counter = c
+  end
+
+  local entry, err = resolve_series(self, label_values)
+  if err then
+    self._log_error(err)
+    if not entry then
+      return
+    end
   end
 
   if not entry.is_overflow and self.exptime and self.exptime > 0 then
@@ -845,6 +862,12 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
     self:log_error(err)
     return
   end
+  local clean_help, help_err = sanitize_help(help)
+  if help_err then
+    self:log_error(help_err)
+    return
+  end
+  help = clean_help
   if exptime ~= nil then
     local exp_num = to_finite_number(exptime)
     if not exp_num or exp_num < 0 then
@@ -873,23 +896,32 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
 
   local b_list, b_count, max_slot, le_suffixes
   if typ == TYPE_HISTOGRAM then
-    b_list = buckets or DEFAULT_BUCKETS
-    if type(b_list) ~= "table" then
+    local raw_buckets = buckets or DEFAULT_BUCKETS
+    if type(raw_buckets) ~= "table" then
       self:log_error("Invalid bucket boundaries in " .. name)
       return
     end
-    b_count = #b_list
+    b_count = #raw_buckets
     if b_count == 0 or b_count > 254 then
       self:log_error("Invalid bucket count in " .. name)
       return
     end
+    for k in pairs(raw_buckets) do
+      if type(k) ~= "number" or k < 1 or k > b_count or k ~= math_floor(k) then
+        self:log_error("Invalid bucket boundaries in " .. name)
+        return
+      end
+    end
+    b_list = {}
     local prev
-    for _, b in ipairs(b_list) do
+    for i = 1, b_count do
+      local b = raw_buckets[i]
       if type(b) ~= "number" or b ~= b or math_abs(b) == math_huge
           or (prev and b <= prev) then
         self:log_error("Invalid bucket boundaries in " .. name)
         return
       end
+      b_list[i] = b
       prev = b
     end
     max_slot = b_count + 1
@@ -898,12 +930,20 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
     max_slot = 0
   end
 
+  local clean_labels
+  if label_names ~= nil then
+    clean_labels = {}
+    for i = 1, #label_names do
+      clean_labels[i] = label_names[i]
+    end
+  end
+
   local metric = {
     name = name,
     help = help,
     typ = typ,
-    label_names = label_names,
-    label_count = label_names and #label_names or 0,
+    label_names = clean_labels,
+    label_count = clean_labels and #clean_labels or 0,
     lookup = {},
     lookup_cold = {},
     lookup_size = 0,
@@ -1020,6 +1060,18 @@ function Prometheus.init(dict_name, options_or_prefix)
     self.remove_expired_keys_interval = MAX_REMOVE_EXPIRED_KEYS_INTERVAL
     self.auto_flush_expired = true
     self.on_full = "drop_new"
+  end
+
+  if type(self.prefix) ~= "string"
+      or (self.prefix ~= "" and not self.prefix:match("^[a-zA-Z_:][a-zA-Z0-9_:]*$")) then
+    error("Invalid prefix option: must be a valid Prometheus metric name prefix string", 2)
+  end
+  local em_err = check_metric_and_label_names(self.error_metric_name)
+  if em_err then
+    error("Invalid error_metric_name: " .. em_err, 2)
+  end
+  if on_full_callback ~= nil and type(on_full_callback) ~= "function" then
+    error("expect on_full_callback to be a function", 2)
   end
 
   self.registry = {}
