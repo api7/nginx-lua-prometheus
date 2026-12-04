@@ -1836,6 +1836,57 @@ function TestPrometheus.testExptimeTransitionsRevivalOOMAndInitOptionValidation(
   c_pre:inc(5)
   luaunit.assertNil(parse_samples(w_new)["pre_init_worker_c"])
 
+  -- 8. Peer exptime reduction revives within check_at; permanent upgrade resists
+  --    concurrent remove_expired_keys(); __overflow__ OOM does not fall through;
+  --    KeyIndex:remove(nil) and 65535B escaped help truncation stay clean.
+  local c_long = w_old:counter("shrink_exp_c", "Shrink", {"k"}, 60)
+  local c_short = w_new:counter("shrink_exp_c", "Shrink", {"k"}, 1)
+  c_long:inc(10, {"api"})
+  w_old._counter:sync()
+  c_short:inc(1, {"api"})
+  w_new._counter:sync()
+  t = 3020 -- L<sid> expired after 1s, while w_old check_at (2s) elapsed << 60s lease_until
+  c_long:inc(7, {"api"})
+  w_old._counter:sync()
+  luaunit.assertEquals(parse_samples(w_new)['shrink_exp_c{k="api"}'], 7)
+
+  -- Simulate concurrent upgrade to permanent during scan_and_reclaim_expired yield
+  local c_race_exp = w_old:counter("race_up_c", "Race up", {"k"}, 2)
+  for i = 1, 505 do
+    c_race_exp:inc(1, {"s_" .. i})
+  end
+  w_old._counter:sync()
+  local c_race_perm = w_new:counter("race_up_c", "Race up", {"k"})
+  local orig_sleep = ngx.sleep
+  ngx.sleep = function()
+    c_race_perm:inc(99, {"s_505"})
+    w_new._counter:sync()
+    t = 3025
+  end
+  w_old.key_index:remove_expired_keys()
+  ngx.sleep = orig_sleep
+  luaunit.assertEquals(parse_samples(w_new)['race_up_c{k="s_505"}'], 100)
+
+  -- Direct __overflow__ input under OOM must not fall through to expiring get_or_create
+  local p_ov2 = require("prometheus").init("ttl_tx_metrics", {on_full = "overflow"})
+  d.no_memory = true
+  local c_ov2 = p_ov2:counter("ov_oom_direct_c", "OV direct", {"k"}, 2)
+  c_ov2:inc(3, {"__overflow__"})
+  c_ov2:inc(3, {"__overflow__\255"})
+  d.no_memory = false
+  p_ov2._counter:sync()
+  luaunit.assertNil(parse_samples(p_ov2)['ov_oom_direct_c{k="__overflow__"}'])
+
+  -- KeyIndex:remove(nil) logs error safely and 65535B help does not leave trailing '\'
+  luaunit.assertNil(w_new.key_index:remove(nil))
+  local long_help = string.rep("a", 65534) .. "\n"
+  local c_lh = w_new:counter("long_help_c", long_help)
+  c_lh:inc(1)
+  w_new._counter:sync()
+  local peer_lh = require("prometheus").init("ttl_tx_metrics")
+  local lh_out = table.concat(peer_lh:metric_data())
+  luaunit.assertStrContains(lh_out, "# TYPE long_help_c counter\nlong_help_c 1\n")
+
   ngx.now = orig_now
   ngx.shared.ttl_tx_metrics = nil
 end

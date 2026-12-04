@@ -15,6 +15,7 @@ local encode_u48 = counter_lib.encode_u48
 local SLOT_BYTES = counter_lib.SLOT_BYTES
 
 local ngx = ngx
+local error = error
 local type = type
 local ipairs = ipairs
 local pcall = pcall
@@ -215,7 +216,22 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   local has_help = (help ~= nil and help ~= false) and 1 or 0
   local hstr = has_help == 1 and tostring(help) or ""
   if #hstr > MAX_SHDICT_KEY_LEN then
-    hstr = string_sub(hstr, 1, MAX_SHDICT_KEY_LEN)
+    local cut = MAX_SHDICT_KEY_LEN
+    while cut > 0 and string_byte(hstr, cut) >= 0x80
+        and string_byte(hstr, cut) <= 0xBF do
+      cut = cut - 1
+    end
+    if cut > 0 and string_byte(hstr, cut) >= 0xC0 then
+      cut = cut - 1
+    end
+    local bs = 0
+    while cut - bs >= 1 and string_byte(hstr, cut - bs) == 0x5C do
+      bs = bs + 1
+    end
+    if bs % 2 == 1 then
+      cut = cut - 1
+    end
+    hstr = string_sub(hstr, 1, cut)
   end
   local bcnt = le_suffixes and #le_suffixes or 0
   local buf = string_char(typ, has_help) .. encode_u16(#hstr) .. hstr .. string_char(bcnt)
@@ -450,6 +466,12 @@ local function delete_series_locked(self, sid, sid_bytes, sval)
       local ok_f = set_fn(dict, kp .. "F" .. encode_u48(top), pos)
       if not ok_f then
         dict:incr(self.free_top_key, -1, 0)
+        if pos == dict:get(self.max_pos_key) then
+          local np = dict:incr(self.max_pos_key, -1, 0)
+          if np and np < self.known_max_pos then
+            self.known_max_pos = np
+          end
+        end
       end
     end
   end
@@ -665,6 +687,7 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
     end
   end
   dict:delete(lkey)
+  dict:delete(kp .. "S" .. sid_bytes)
 
   local vprefix_old = kp .. "V" .. sid_bytes
   local wipe_max = math_max(new_max_slot, rec_max_slot or 0)
@@ -672,106 +695,140 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
     dict:delete(vprefix_old .. SLOT_BYTES[s])
   end
 
-  local function reclaim_and_fallback_on_oom(err_code)
-    if err_code == "no memory" then
-      local now = ngx.now and ngx.now() or 0
-      if can_try_reclaim_expired(self, dict, now) then
-        if reclaim_expired_batch_locked(self, 1024) == 0 then
-          arm_reclaim_cooldown(self, dict, now)
+  local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
+  local pos_bytes = encode_u48(pos)
+  local pkey = kp .. "P" .. pos_bytes
+
+  local function cleanup_aborted_revival()
+    if #dkey <= MAX_SHDICT_KEY_LEN and dict:get(dkey) == sid then
+      dict:delete(dkey)
+    end
+    if dict:get(pkey) == sid then
+      dict:delete(pkey)
+      local top, terr = dict:incr(self.free_top_key, 1, 0)
+      if top and not terr then
+        if not set_fn(dict, kp .. "F" .. encode_u48(top), pos) then
+          dict:incr(self.free_top_key, -1, 0)
+          if pos == dict:get(self.max_pos_key) then
+            local np = dict:incr(self.max_pos_key, -1, 0)
+            if np and np < self.known_max_pos then
+              self.known_max_pos = np
+            end
+          end
         end
       end
-      local cur_sval = dict:get(kp .. "S" .. sid_bytes)
-      if cur_sval and delete_series_locked(self, sid, sid_bytes, cur_sval) then
-        bump_del_ver(self)
+    end
+    local ac = dict:incr(self.active_cnt_key, -1, 0)
+    if ac and ac < 0 then
+      dict:set(self.active_cnt_key, 0)
+    end
+    local mcnt_key = self.prefix .. "mcnt:" .. metric_name
+    local mc = dict:incr(mcnt_key, -1, 0)
+    if mc and mc < 0 then
+      dict:set(mcnt_key, 0)
+    end
+    bump_del_ver(self)
+  end
+
+  local function attempt_revive()
+    local new_sid, alloc_err = alloc_monotonic_sid_locked(self)
+    if not new_sid then
+      local is_oom = (alloc_err == "no memory")
+      local msg = (alloc_err == "max_repairs_exceeded") and "lru eviction" or alloc_err
+      return nil, nil, msg, is_oom
+    end
+
+    local new_sid_bytes = encode_u48(new_sid)
+    local new_sval = pack_srecord(pos_bytes, new_max_slot, true, metric_name, label_suffix)
+    local do_prealloc = (prealloc_slot0 == true)
+    local vkey0 = kp .. "V" .. new_sid_bytes .. SLOT_BYTES[0]
+
+    if do_prealloc then
+      local ok_v, err_v, f_v = set_fn(dict, vkey0, 0)
+      if f_v or not ok_v then
+        if ok_v then
+          dict:delete(vkey0)
+        end
+        return nil, nil, err_v or "lru eviction", (err_v == "no memory")
       end
-      return false, "reclaimed", false, nil, nil
     end
-    local msg = err_code or "lru eviction"
-    ngx.log(ngx.ERR, "error reviving lease in shdict: ", msg)
-    return false, msg, false, nil, nil
-  end
 
-  local new_sid, alloc_err = alloc_monotonic_sid_locked(self)
-  if not new_sid then
-    if alloc_err == "no memory" then
-      return reclaim_and_fallback_on_oom("no memory")
-    end
-    local msg = (alloc_err == "max_repairs_exceeded") and "lru eviction" or alloc_err
-    ngx.log(ngx.ERR, "error allocating sid on lease revival: ", msg)
-    return false, msg, false, nil, nil
-  end
-
-  local new_sid_bytes = encode_u48(new_sid)
-  local pos_bytes = encode_u48(pos)
-  local new_sval = pack_srecord(pos_bytes, new_max_slot, true, metric_name, label_suffix)
-  local do_prealloc = (prealloc_slot0 == true)
-  local vkey0 = kp .. "V" .. new_sid_bytes .. SLOT_BYTES[0]
-
-  if do_prealloc then
-    local ok_v, err_v, f_v = set_fn(dict, vkey0, 0)
-    if f_v or not ok_v then
-      if ok_v then
+    local ok_l, err_l, f_l = set_fn(dict, kp .. "L" .. new_sid_bytes, 1, exptime)
+    if f_l or not ok_l then
+      if do_prealloc then
         dict:delete(vkey0)
       end
-      return reclaim_and_fallback_on_oom(err_v)
+      if ok_l then
+        dict:delete(kp .. "L" .. new_sid_bytes)
+      end
+      return nil, nil, err_l or "lru eviction", (err_l == "no memory")
     end
-  end
 
-  local ok_l, err_l, f_l = set_fn(dict, kp .. "L" .. new_sid_bytes, 1, exptime)
-  if f_l or not ok_l then
-    if do_prealloc then
-      dict:delete(vkey0)
-    end
-    if ok_l then
+    local ok_s, err_s, f_s = set_fn(dict, kp .. "S" .. new_sid_bytes, new_sval)
+    if f_s or not ok_s then
+      if do_prealloc then
+        dict:delete(vkey0)
+      end
+      if ok_s then
+        dict:delete(kp .. "S" .. new_sid_bytes)
+      end
       dict:delete(kp .. "L" .. new_sid_bytes)
+      return nil, nil, err_s or "lru eviction", (err_s == "no memory")
     end
-    return reclaim_and_fallback_on_oom(err_l)
-  end
 
-  local ok_s, err_s, f_s = set_fn(dict, kp .. "S" .. new_sid_bytes, new_sval)
-  if f_s or not ok_s then
-    if do_prealloc then
-      dict:delete(vkey0)
-    end
-    if ok_s then
+    local ok_d, err_d, f_d = set_fn(dict, dkey, new_sid)
+    if f_d or not ok_d then
+      if ok_d then
+        set_fn(dict, dkey, sid)
+      end
+      if do_prealloc then
+        dict:delete(vkey0)
+      end
       dict:delete(kp .. "S" .. new_sid_bytes)
+      dict:delete(kp .. "L" .. new_sid_bytes)
+      return nil, nil, err_d or "lru eviction", (err_d == "no memory")
     end
-    dict:delete(kp .. "L" .. new_sid_bytes)
-    return reclaim_and_fallback_on_oom(err_s)
-  end
 
-  local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
-  local ok_d, err_d, f_d = set_fn(dict, dkey, new_sid)
-  if f_d or not ok_d then
-    if ok_d then
+    local ok_p, err_p, f_p = set_fn(dict, pkey, new_sid)
+    if f_p or not ok_p then
+      if ok_p then
+        set_fn(dict, pkey, sid)
+      end
       set_fn(dict, dkey, sid)
+      if do_prealloc then
+        dict:delete(vkey0)
+      end
+      dict:delete(kp .. "S" .. new_sid_bytes)
+      dict:delete(kp .. "L" .. new_sid_bytes)
+      return nil, nil, err_p or "lru eviction", (err_p == "no memory")
     end
-    if do_prealloc then
-      dict:delete(vkey0)
-    end
-    dict:delete(kp .. "S" .. new_sid_bytes)
-    dict:delete(kp .. "L" .. new_sid_bytes)
-    return reclaim_and_fallback_on_oom(err_d)
+
+    return new_sid, new_sid_bytes, nil, false
   end
 
-  local pkey = kp .. "P" .. pos_bytes
-  local ok_p, err_p, f_p = set_fn(dict, pkey, new_sid)
-  if f_p or not ok_p then
-    if ok_p then
-      set_fn(dict, pkey, sid)
+  local new_sid, new_sid_bytes, rev_err, is_oom = attempt_revive()
+  if not new_sid and is_oom then
+    local now = ngx.now and ngx.now() or 0
+    if can_try_reclaim_expired(self, dict, now) then
+      if reclaim_expired_batch_locked(self, 1024) > 0 then
+        new_sid, new_sid_bytes, rev_err, is_oom = attempt_revive()
+      else
+        arm_reclaim_cooldown(self, dict, now)
+      end
     end
-    set_fn(dict, dkey, sid)
-    if do_prealloc then
-      dict:delete(vkey0)
+  end
+  if not new_sid then
+    if is_oom then
+      arm_reclaim_cooldown(self, dict, ngx.now and ngx.now() or 0)
     end
-    dict:delete(kp .. "S" .. new_sid_bytes)
-    dict:delete(kp .. "L" .. new_sid_bytes)
-    return reclaim_and_fallback_on_oom(err_p)
+    cleanup_aborted_revival()
+    if not is_oom then
+      ngx.log(ngx.ERR, "error reviving lease in shdict: ", rev_err)
+    end
+    return false, is_oom and "no memory" or rev_err, false, nil, nil
   end
 
-  dict:delete(kp .. "S" .. sid_bytes)
   bump_del_ver(self)
-
   return true, nil, true, new_sid, new_sid_bytes
 end
 
@@ -1260,6 +1317,13 @@ function SeriesStore:get_or_create(metric_name, label_suffix, max_slot, exptime,
   local sid, sid_bytes, lerr, revived =
     self:lookup_sid(metric_name, label_suffix, max_slot, exptime, prealloc_slot0)
   if lerr then
+    if lerr == "no memory" or lerr == "lru eviction" then
+      local full_err = err_msg_lru_eviction or "lru eviction"
+      if self.on_full_callback then
+        pcall(self.on_full_callback, full_err)
+      end
+      return nil, nil, full_err, false
+    end
     return nil, nil, lerr, false
   end
   if sid then
@@ -1334,7 +1398,10 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
     local sid_bytes = encode_u48(sid)
     local sval = dict:get(kp .. "S" .. sid_bytes)
     if sval then
-      delete_series_locked(self, sid, sid_bytes, sval)
+      local _, _, _, mname, lsuf = unpack_srecord(sval)
+      if mname == metric_name and lsuf == label_suffix then
+        delete_series_locked(self, sid, sid_bytes, sval)
+      end
     elseif dict:get(dkey) == sid then
       dict:delete(dkey)
     end
@@ -1349,6 +1416,10 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
 end
 
 function SeriesStore:remove(full_key, err_msg_lru_eviction)
+  if type(full_key) ~= "string" then
+    ngx.log(ngx.ERR, "Trying to remove non-existent key: ", tostring(full_key))
+    return nil
+  end
   local mname, lsuf = split_full_key(full_key)
   return self:remove_series(mname, lsuf, err_msg_lru_eviction, false)
 end
@@ -1397,7 +1468,10 @@ function SeriesStore:remove_metric(metric_name, max_sid)
       local sid_bytes = encode_u48(sid)
       local sval = dict:get(kp .. "S" .. sid_bytes)
       if sval then
-        delete_series_locked(self, sid, sid_bytes, sval)
+        local _, _, _, mname = unpack_srecord(sval)
+        if mname == metric_name then
+          delete_series_locked(self, sid, sid_bytes, sval)
+        end
       end
     end
     bump_del_ver(self)
@@ -1466,7 +1540,8 @@ local function scan_and_reclaim_expired(self)
           local locked = acquire_lock(self)
           if locked then
             local sval2 = dict:get(kp .. "S" .. sid_bytes)
-            if sval2 and dict:get(kp .. "L" .. sid_bytes) == nil then
+            if sval2 and string_byte(sval2, 8) == 1
+                and dict:get(kp .. "L" .. sid_bytes) == nil then
               if delete_series_locked(self, sid, sid_bytes, sval2) then
                 bump_del_ver(self)
               end

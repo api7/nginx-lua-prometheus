@@ -381,7 +381,7 @@ local function ensure_overflow_entry(parent, metric)
     prealloc_slot0 = false,
     bypass_watermark = true,
   }
-  parent.key_index:add(spec, ERR_MSG_LRU_EVICTION, nil)
+  local err = parent.key_index:add(spec, ERR_MSG_LRU_EVICTION, nil)
   if spec.sid then
     local kp = parent.key_index.kp
     metric._overflow_entry = {
@@ -393,7 +393,9 @@ local function ensure_overflow_entry(parent, metric)
       lease_until = 0,
       is_overflow = true,
     }
+    return nil
   end
+  return err or ERR_MSG_LRU_EVICTION
 end
 
 local function is_capacity_error(err)
@@ -427,12 +429,14 @@ local function resolve_series(self, label_values)
 
   if parent.on_full == "overflow" and self.label_count > 0
       and ckey == self._overflow_ckey then
+    local ov_err
     if not self._overflow_entry or self._dict:get(self._overflow_entry.skey) == nil then
-      ensure_overflow_entry(parent, self)
+      ov_err = ensure_overflow_entry(parent, self)
     end
     if self._overflow_entry then
       return self._overflow_entry, nil
     end
+    return nil, ov_err or ERR_MSG_LRU_EVICTION
   end
 
   local entry = self.lookup[ckey]
@@ -452,8 +456,9 @@ local function resolve_series(self, label_values)
   local now
   if entry then
     if entry.is_overflow then
+      local ov_err
       if self._dict:get(entry.skey) == nil then
-        ensure_overflow_entry(parent, self)
+        ov_err = ensure_overflow_entry(parent, self)
         entry = self._overflow_entry
         if entry then
           self.lookup[ckey] = entry
@@ -465,6 +470,7 @@ local function resolve_series(self, label_values)
       if entry then
         return entry, nil
       end
+      return nil, ov_err or ERR_MSG_LRU_EVICTION
     elseif self.exptime and self.exptime > 0 then
       now = ngx.now()
       local is_gauge = (self.typ == TYPE_GAUGE)
@@ -475,7 +481,8 @@ local function resolve_series(self, label_values)
           self.lookup_cold[ckey] = nil
           entry = nil
         else
-          if is_gauge or (now + guard >= entry.lease_until) then
+          if is_gauge or (now + guard >= entry.lease_until)
+              or self._dict:get(store.kp .. "L" .. entry.sid_bytes) == nil then
             local lok, lerr, revived, nsid, nsb = store:renew_or_revive_lease(
               entry.sid, entry.sid_bytes, self.exptime, self.max_slot,
               self.typ ~= TYPE_GAUGE)
@@ -485,11 +492,17 @@ local function resolve_series(self, label_values)
                 self.lookup_cold[ckey] = nil
                 entry = nil
               else
-                if store.on_full_callback and is_capacity_error(lerr) then
-                  pcall(store.on_full_callback, lerr or ERR_MSG_LRU_EVICTION)
+                if parent._counter then
+                  parent._counter:discard_sid(entry.sid, self.max_slot)
+                end
+                self.lookup[ckey] = nil
+                self.lookup_cold[ckey] = nil
+                local cap_err = is_capacity_error(lerr)
+                if store.on_full_callback and cap_err then
+                  pcall(store.on_full_callback, ERR_MSG_LRU_EVICTION)
                 end
                 if parent.on_full == "overflow" and self.label_count > 0
-                    and is_capacity_error(lerr) then
+                    and cap_err then
                   if not self._overflow_entry
                       or self._dict:get(self._overflow_entry.skey) == nil then
                     ensure_overflow_entry(parent, self)
@@ -499,7 +512,7 @@ local function resolve_series(self, label_values)
                     return self._overflow_entry, nil
                   end
                 end
-                return nil, lerr or ERR_MSG_LRU_EVICTION
+                return nil, cap_err and ERR_MSG_LRU_EVICTION or (lerr or ERR_MSG_LRU_EVICTION)
               end
             else
               if revived then
@@ -544,8 +557,9 @@ local function resolve_series(self, label_values)
   local label_suffix = format_label_suffix(self.label_names, label_values)
   if parent.on_full == "overflow" and self.label_count > 0
       and label_suffix == self._overflow_suffix then
+    local ov_err
     if not self._overflow_entry or self._dict:get(self._overflow_entry.skey) == nil then
-      ensure_overflow_entry(parent, self)
+      ov_err = ensure_overflow_entry(parent, self)
     end
     if self._overflow_entry then
       if self.lookup_size >= self.lookup_max_size then
@@ -557,6 +571,7 @@ local function resolve_series(self, label_values)
       self.lookup_size = self.lookup_size + 1
       return self._overflow_entry, nil
     end
+    return nil, ov_err or ERR_MSG_LRU_EVICTION
   end
 
   local sid, sid_bytes, store_err, revived = store:get_or_create(
@@ -651,7 +666,7 @@ local function inc_gauge(self, value, label_values)
 
   local dict = self._dict
   local _, ierr, forcible
-  if self._store.watermark_bytes > 0 and dict.safe_add then
+  if dict.safe_add then
     local nv
     nv, ierr, forcible = dict:incr(entry.vkey0, num)
     if not nv and ierr == "not found" then
@@ -691,7 +706,7 @@ local function set_gauge(self, value, label_values)
     return
   end
 
-  local set_fn = (self._store.watermark_bytes > 0 and self._dict.safe_set) or self._dict.set
+  local set_fn = self._dict.safe_set or self._dict.set
   local _, serr, forcible = set_fn(self._dict, entry.vkey0, num)
   if self._dict:get(entry.skey) == nil then
     self._dict:delete(entry.vkey0)
@@ -1134,7 +1149,7 @@ function Prometheus:init_worker(sync_interval)
   end
   local counter_instance, err = resty_counter_lib.new(
     self.dict_name, self.sync_interval, self.error_metric_name,
-    self.key_index.kp, self.key_index.watermark_bytes > 0)
+    self.key_index.kp, self.dict.safe_add ~= nil)
   if err then
     error(err, 2)
   end

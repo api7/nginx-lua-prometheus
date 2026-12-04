@@ -203,9 +203,10 @@ if xw_revive_prom and ngx.worker.count and ngx.worker.count() >= 2 then
     error("timed out waiting for worker " .. wid .. " cmd " .. cmd)
   end
   local pid0 = run_on_worker(0, "w0_seed_and_buffer")
-  ngx.sleep(0.55)
-  local pid1 = run_on_worker(1, "w1_revive")
+  local pid1 = run_on_worker(1, "w1_upgrade_perm")
   assert(pid0 ~= pid1, "expected distinct OS worker PIDs")
+  ngx.sleep(0.55)
+  run_on_worker(1, "w1_revive")
   run_on_worker(0, "w0_flush_stale")
   local xw_out = table.concat(xw_revive_prom:metric_data())
   run_on_worker(1, "w1_del")
@@ -213,6 +214,8 @@ if xw_revive_prom and ngx.worker.count and ngx.worker.count() >= 2 then
   local xw_del_out = table.concat(xw_del_prom:metric_data())
   assert(xw_out:find('xw_revive_total{k="api"} 1\n', 1, true),
          "real cross-worker revival failed to drop stale buffered increment: " .. xw_out)
+  assert(xw_out:find('xw_upgrade_total{k="u"} 15\n', 1, true),
+         "real cross-worker unsynced buffer was dropped after permanent upgrade: " .. xw_out)
   assert(xw_del_out:find('xw_del_total{k="x"} 3\n', 1, true),
          "real cross-worker del() failed to invalidate peer lookup cache: " .. xw_del_out)
 end
@@ -300,12 +303,49 @@ if ngx.shared.wm_reclaim_metrics then
 end
 
 -- Regression: sub-millisecond exptime (0.0005s) must clamp to 1ms instead of
--- truncating to 0ms (immortal) in OpenResty shdict.
+-- truncating to 0ms (immortal) in OpenResty shdict, and zero-net-memory revival
+-- + watermark_free_ratio=0 bucket expansion must preserve active series.
 do
   local subms = new("subms_")
   assert(not subms:add("subms_key", "eviction", 0.0005))
   ngx.sleep(0.02)
   assert(#subms:list() == 0, "sub-millisecond exptime became immortal in shdict")
+end
+
+if wm_zero_64k_prom then
+  local wdict = ngx.shared.wm_zero_64k_metrics
+  local c_keep = wm_zero_64k_prom:counter("wm0_keep_c", "Keep", {"k"})
+  local h_wm0 = wm_zero_64k_prom:histogram("wm0_lat_h", "Lat", {"k"}, {0.01, 0.1, 1, 5, 10})
+  local c_rev = wm_zero_64k_prom:counter("wm0_rev_c", "Rev", {"k"}, 0.05)
+  local pad = string.rep("x", 140)
+  c_keep:inc(42, {"keep"})
+  h_wm0:observe(9.0, {"keep"})
+  c_rev:inc(10, {"target_" .. pad})
+  wm_zero_64k_prom._counter:sync()
+  for i = 1, 300 do
+    h_wm0:observe(0.005, {"s_" .. i .. "_" .. pad})
+  end
+  wm_zero_64k_prom._counter:sync()
+  local idx = 1
+  while wdict:safe_set("pad256_" .. idx, pad) do
+    idx = idx + 1
+  end
+  for i = 1, 300 do
+    for _, v in ipairs({0.05, 0.5, 2.0, 8.0, 20.0}) do
+      h_wm0:observe(v, {"s_" .. i .. "_" .. pad})
+    end
+  end
+  wm_zero_64k_prom._counter:sync()
+  ngx.sleep(0.08)
+  c_rev:inc(7, {"target_" .. pad})
+  wm_zero_64k_prom._counter:sync()
+  local wm0_out = table.concat(wm_zero_64k_prom:metric_data())
+  assert(wm0_out:find('wm0_keep_c{k="keep"} 42\n', 1, true),
+         "watermark_free_ratio=0 evicted core counter series")
+  assert(wm0_out:find('wm0_lat_h_bucket{k="keep",le="10"} 1\n', 1, true),
+         "watermark_free_ratio=0 evicted cold histogram bucket")
+  assert(wm0_out:find('wm0_rev_c{k="target_' .. pad .. '"} 7\n', 1, true),
+         "revival self-destructed when slab class was full")
 end
 
 ngx.say("ok")
