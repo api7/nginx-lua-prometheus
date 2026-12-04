@@ -106,12 +106,22 @@ section of nginx configuration.
   * `sync_interval` (number): sets per-worker counter sync interval in seconds.
     This sets the boundary on eventual consistency of counter metrics. Defaults
     to 1.
-  * `lookup_max_size` (number): maximum size of a per-metric lookup table
-    maintained by each worker to cache full metric names. Defaults to 1000.
-    If you have metrics with extremely high cardinality and lots of available
-    RAM, you might want to increase this to avoid cache getting flushed too
-    often. Decreasing this makes sense if you have a very large number of
-    metrics or need to minimize memory usage of this library.
+  * `lookup_max_size` (number): maximum size of each generation in the
+    two-generation per-metric worker lookup cache (`hot` and `cold`). Defaults
+    to 16384. Active series in the `cold` generation are promoted to `hot` on
+    access without touching `lua_shared_dict` or wiping the active working set.
+  * `watermark_free_ratio` (number): fraction of `lua_shared_dict` capacity
+    reserved as a safety watermark before rejecting brand-new series
+    registrations (`0` disables the watermark check). Defaults to `0.05` (5%,
+    clamped between 64 KiB and 8 MiB) so unbounded cardinality spikes cannot
+    LRU-evict existing active series or cold histogram tail buckets.
+  * `on_full` (string): policy when a new series cannot be registered due to
+    dictionary watermark or `max_series_per_metric`. `"drop_new"` (default)
+    drops only the new series and increments the error metric; `"overflow"`
+    aggregates excess series into a pre-allocated `__overflow__` label tuple.
+  * `max_series_per_metric` (number): optional per-metric active series cap.
+  * `on_full_callback` (function): optional callback invoked with the error
+    message when a shared-dictionary capacity limit is reached.
   * `remove_expired_keys_interval` (number): cleanup interval in seconds.
     Defaults to 3600, which is also the maximum: larger values are capped to
     it. Cleanup checks slots whose recorded deadlines have passed and yields
