@@ -67,6 +67,7 @@ local can_yield_phases = {
 local DEFAULT_ERROR_METRIC_NAME = "nginx_metric_errors_total"
 local DEFAULT_SYNC_INTERVAL = 1
 local MAX_REMOVE_EXPIRED_KEYS_INTERVAL = 3600
+local MAX_EXPTIME = 4294967296
 local DEFAULT_LOOKUP_MAX_SIZE = 4096
 local DEFAULT_BUCKETS = {0.005, 0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.2, 0.3,
                          0.4, 0.5, 0.75, 1, 1.5, 2, 3, 4, 5, 10}
@@ -450,7 +451,21 @@ local function resolve_series(self, label_values)
 
   local now
   if entry then
-    if not entry.is_overflow and self.exptime and self.exptime > 0 then
+    if entry.is_overflow then
+      if self._dict:get(entry.skey) == nil then
+        ensure_overflow_entry(parent, self)
+        entry = self._overflow_entry
+        if entry then
+          self.lookup[ckey] = entry
+        else
+          self.lookup[ckey] = nil
+          self.lookup_cold[ckey] = nil
+        end
+      end
+      if entry then
+        return entry, nil
+      end
+    elseif self.exptime and self.exptime > 0 then
       now = ngx.now()
       local is_gauge = (self.typ == TYPE_GAUGE)
       local guard = math_max(parent.sync_interval * 2, 1)
@@ -508,7 +523,7 @@ local function resolve_series(self, label_values)
           end
         end
       end
-    elseif not entry.is_overflow then
+    else
       now = ngx.now()
       if now >= entry.check_at then
         local sval = self._dict:get(entry.skey)
@@ -870,9 +885,12 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
   help = clean_help
   if exptime ~= nil then
     local exp_num = to_finite_number(exptime)
-    if not exp_num or exp_num < 0 then
+    if not exp_num or exp_num < 0 or exp_num > MAX_EXPTIME then
       self:log_error("Invalid exptime in " .. name)
       return
+    end
+    if exp_num > 0 and exp_num < 0.001 then
+      exp_num = 0.001
     end
     exptime = exp_num
   end

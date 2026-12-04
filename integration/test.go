@@ -112,7 +112,10 @@ func checkBucketBoundaries(mfs map[string]*dto.MetricFamily, metric string) erro
 func main() {
 	flag.Parse()
 
-	indexClient := &http.Client{Timeout: 10 * time.Second}
+	indexClient := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
 	for _, endpoint := range []string{"/test_index", "/test_cleanup"} {
 		resp, err := indexClient.Get("http://localhost:18001" + endpoint)
 		if err != nil {

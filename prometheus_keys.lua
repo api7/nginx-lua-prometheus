@@ -36,7 +36,22 @@ local DEFAULT_REMOVE_EXPIRED_KEYS_INTERVAL = 600
 local REMOVE_EXPIRED_KEYS_YIELD_EVERY = 500
 local MAX_COUNTER_REPAIRS = 1000
 local MAX_SHDICT_KEY_LEN = 65535
+local MAX_EXPTIME = 4294967296
 SeriesStore.REMOVE_EXPIRED_KEYS_YIELD_EVERY = REMOVE_EXPIRED_KEYS_YIELD_EVERY
+
+local function normalize_exptime(exptime)
+  if exptime == nil then
+    return nil, nil
+  end
+  local n = tonumber(exptime)
+  if not n or n ~= n or n < 0 or n > MAX_EXPTIME then
+    return nil, "Invalid exptime"
+  end
+  if n > 0 and n < 0.001 then
+    n = 0.001
+  end
+  return n, nil
+end
 
 local function decode_u48(str, offset)
   offset = offset or 1
@@ -762,6 +777,11 @@ end
 
 function SeriesStore:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot,
                                            prealloc_slot0)
+  local exp_err
+  exptime, exp_err = normalize_exptime(exptime)
+  if exp_err or not exptime or exptime <= 0 then
+    return false, exp_err or "Invalid exptime", false, nil, nil
+  end
   local dict = self.dict
   local kp = self.kp
   local lkey = kp .. "L" .. sid_bytes
@@ -769,9 +789,6 @@ function SeriesStore:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot,
     local can_fast_expire = true
     if dict.ttl then
       local rem_ttl = dict:ttl(lkey)
-      if rem_ttl == 0 then
-        return true, nil, false, sid, sid_bytes
-      end
       can_fast_expire = (rem_ttl ~= nil and rem_ttl > 0.05)
     end
     if can_fast_expire then
@@ -807,6 +824,11 @@ end
 -- Returns: sid, sid_bytes, err_msg, revived
 function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
                                 prealloc_slot0)
+  local exp_err
+  exptime, exp_err = normalize_exptime(exptime)
+  if exp_err then
+    return nil, nil, exp_err, false
+  end
   local dict = self.dict
   local kp = self.kp
   local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
@@ -1005,17 +1027,19 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     pos = nil
     pos_from_max = false
     f2, f3, f4, f5, f6, f7 = nil, nil, nil, nil, nil, nil
+    local picked_free_top = nil
     local free_top = dict:get(self.free_top_key) or 0
     while free_top > 0 do
       local fkey = kp .. "F" .. encode_u48(free_top)
       local candidate = dict:get(fkey)
+      if candidate and dict:get(kp .. "P" .. encode_u48(candidate)) == nil then
+        pos = candidate
+        picked_free_top = free_top
+        break
+      end
       dict:delete(fkey)
       dict:set(self.free_top_key, free_top - 1)
       free_top = free_top - 1
-      if candidate and dict:get(kp .. "P" .. encode_u48(candidate)) == nil then
-        pos = candidate
-        break
-      end
     end
 
     if not pos then
@@ -1050,14 +1074,6 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     local function rollback_pos()
       if pos_from_max then
         dict:incr(self.max_pos_key, -1, 0)
-        return
-      end
-      local top, terr = dict:incr(self.free_top_key, 1, 0)
-      if top and not terr then
-        local ok_f = safe_set(dict, kp .. "F" .. encode_u48(top), pos)
-        if not ok_f then
-          dict:incr(self.free_top_key, -1, 0)
-        end
       end
     end
 
@@ -1115,6 +1131,11 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
         (err_d == "no memory")
     end
 
+    if picked_free_top then
+      dict:delete(kp .. "F" .. encode_u48(picked_free_top))
+      dict:set(self.free_top_key, picked_free_top - 1)
+    end
+
     local ok_p, err_p
     ok_p, err_p, f6 = safe_set(dict, kp .. "P" .. pos_bytes, new_sid)
     if not ok_p then
@@ -1126,7 +1147,16 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
       if has_exp then
         dict:delete(kp .. "L" .. sid_bytes)
       end
-      rollback_pos()
+      if picked_free_top then
+        local top, terr = dict:incr(self.free_top_key, 1, 0)
+        if top and not terr then
+          if not safe_set(dict, kp .. "F" .. encode_u48(top), pos) then
+            dict:incr(self.free_top_key, -1, 0)
+          end
+        end
+      else
+        rollback_pos()
+      end
       return false, "Unexpected error setting series position: " .. tostring(err_p),
         (err_p == "no memory")
     end
@@ -1188,11 +1218,10 @@ end
 -- Unified registration entry point supporting both v2 structured specs and
 -- v1 KeyIndex:add(key_or_keys, err_msg_lru_eviction, exptime) callers/hooks.
 function SeriesStore:add(key_or_spec, err_msg_lru_eviction, exptime)
-  if exptime ~= nil then
-    exptime = tonumber(exptime)
-    if not exptime or exptime ~= exptime or exptime < 0 or exptime == 1 / 0 then
-      return "Invalid exptime"
-    end
+  local exp_err
+  exptime, exp_err = normalize_exptime(exptime)
+  if exp_err then
+    return exp_err
   end
   if type(key_or_spec) == "table" and key_or_spec.metric_name ~= nil then
     local sid, sid_bytes, err, revived = register_series_internal(

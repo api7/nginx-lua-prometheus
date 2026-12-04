@@ -184,7 +184,7 @@ local function sync(_, self)
   -- 3. Backward-compatible raw string-keyed increments.
   local str_incs = self.increments
   for k, value in pairs(str_incs) do
-    if k == self.error_metric_name then
+    if k == self.error_metric_name or (st.error_metrics and st.error_metrics[k]) then
       _, err, forcible = dict:incr(k, value.v, 0)
     else
       _, err, forcible = safe_incr_slot(dict, k, value.v, safe_write)
@@ -231,11 +231,15 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp, safe_write)
       leases = {},
       sid_bytes_cache = {},
       sid_cache_count = 0,
+      error_metrics = {},
     }
     state_by_dict[shdict_name] = st
     timer_started[shdict_name] = nil
   elseif safe_write then
     st.safe_write = true
+  end
+  if error_metric_name then
+    st.error_metrics[error_metric_name] = true
   end
 
   local self = setmetatable({
@@ -288,6 +292,9 @@ function _M:incr_slot(sid, slot, step, sid_bytes)
 end
 
 function _M:touch_lease(sid, exptime, sid_bytes)
+  if exptime and exptime > 0 and exptime < 0.001 then
+    exptime = 0.001
+  end
   if sid_bytes then
     cache_sid_bytes(self.state, sid, sid_bytes)
   end
@@ -304,6 +311,9 @@ end
 
 function _M:incr(key, step, exptime)
   step = step or 1
+  if exptime and exptime > 0 and exptime < 0.001 then
+    exptime = 0.001
+  end
   local value = self.increments[key]
   if value then
     value.v = step + value.v

@@ -299,4 +299,13 @@ if ngx.shared.wm_reclaim_metrics then
          "watermark_free_ratio=0 failed to reclaim expired series on OOM")
 end
 
+-- Regression: sub-millisecond exptime (0.0005s) must clamp to 1ms instead of
+-- truncating to 0ms (immortal) in OpenResty shdict.
+do
+  local subms = new("subms_")
+  assert(not subms:add("subms_key", "eviction", 0.0005))
+  ngx.sleep(0.02)
+  assert(#subms:list() == 0, "sub-millisecond exptime became immortal in shdict")
+end
+
 ngx.say("ok")

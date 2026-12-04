@@ -1230,6 +1230,21 @@ function TestPrometheus:testWatermarkDropNewAndRollback()
   luaunit.assertNil(s['wm_c{k="nomem"}'])
   luaunit.assertEquals(p:stats().max_pos, 1)
   luaunit.assertEquals(p:stats().free_positions, 0)
+
+  -- Also verify free_positions > 0 does not leak when safe_set fails with "no memory"
+  c:inc(1, {"temp_pos"})
+  c:del({"temp_pos"})
+  luaunit.assertEquals(p:stats().max_pos, 2)
+  luaunit.assertEquals(p:stats().free_positions, 1)
+  d.no_memory = true
+  c:inc(1, {"nomem2"})
+  d.no_memory = false
+  luaunit.assertEquals(p:stats().max_pos, 2)
+  luaunit.assertEquals(p:stats().free_positions, 1)
+  c:inc(1, {"reused_after_oom"})
+  p._counter:sync()
+  luaunit.assertEquals(p:stats().max_pos, 2)
+  luaunit.assertEquals(p:stats().free_positions, 0)
   ngx.shared.wm_metrics = self.dict
 end
 
@@ -1257,6 +1272,20 @@ function TestPrometheus:testNearExpiryHistogramPreservesColdBuckets()
   luaunit.assertEquals(s['edge_h_bucket{r="api",le="0.1"}'], 1)
   luaunit.assertEquals(s['edge_h_bucket{r="api",le="5"}'], 2)
   luaunit.assertEquals(s['edge_h_count{r="api"}'], 2)
+
+  -- Exact ttl() == 0 boundary must still renew/revive instead of returning early
+  local g_zero = p:gauge("edge_g_ttl0", "TTL0", {"r"}, 1)
+  t = 1010
+  g_zero:set(7, {"api"}) -- expires at 1011
+  t = 1011               -- SimpleDict:get is non-nil while SimpleDict:ttl(lkey) == 0
+  g_zero:set(8, {"api"}) -- must extend lease to 1012
+  t = 1012
+  luaunit.assertEquals(parse_samples(p)['edge_g_ttl0{r="api"}'], 8)
+
+  -- Sub-millisecond exptime clamps to 0.001s and extreme exptime is rejected
+  local c_subms = p:counter("edge_c_subms", "Subms", {"r"}, 0.0005)
+  luaunit.assertEquals(c_subms.exptime, 0.001)
+  luaunit.assertNil(p:counter("edge_c_huge", "Huge", {"r"}, 1e20))
 
   ngx.now = orig_now
   ngx.shared.exp_edge_metrics = self.dict
