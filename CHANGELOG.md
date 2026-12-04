@@ -18,9 +18,13 @@ of changes.
   - `key_index:list()` returns logical series names instead of internal bucket
     suffixes or raw `shdict` value keys (shared dictionary entries now use a
     compact binary key layout).
-  - Added `watermark_free_ratio`, `on_full` (`"drop_new"` / `"overflow"`),
+  - Added `watermark_free_ratio` (default `0.05` / 5% reserved headroom; set `0`
+    to disable), `on_full` (`"drop_new"` by default, or `"overflow"`),
     `max_series_per_metric`, and `on_full_callback` options to protect active
     series from LRU eviction on cardinality spikes.
+  - `metric_data()` and `collect()` emit metric families in registration order
+    (and series in dense scan-position order) without global lexicographical
+    sorting across metric families.
 
 ## 1.3.0
 

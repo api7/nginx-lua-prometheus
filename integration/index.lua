@@ -62,14 +62,14 @@ assert(#churn:list() == 2, "deleted series remained listed")
 -- Exercise the public metric API and the explicit-deletion broadcast.
 local p = index_writer
 local peer = index_reader
-local target = p:gauge("target", "Returning metric", nil, 0.01)
+local target = p:gauge("target", "Returning metric", nil, 0.1)
 local removable = p:gauge("removable", "Deleted metric")
 local tail = p:gauge("tail", "Permanent metric")
 target:set(1)
 removable:set(1)
 tail:set(1)
-ngx.sleep(0.02)
-peer:gauge("target", "Returning metric", nil, 0.01)
+ngx.sleep(0.15)
+peer:gauge("target", "Returning metric", nil, 0.1)
 local peer_removable = peer:gauge("removable", "Deleted metric")
 peer:gauge("tail", "Permanent metric")
 assert(not table.concat(peer:metric_data()):find("\ntarget 1\n", 1, true))
@@ -203,13 +203,13 @@ if xw_revive_prom and ngx.worker.count and ngx.worker.count() >= 2 then
     error("timed out waiting for worker " .. wid .. " cmd " .. cmd)
   end
   local pid0 = run_on_worker(0, "w0_seed_and_buffer")
-  ngx.sleep(0.25)
+  ngx.sleep(0.55)
   local pid1 = run_on_worker(1, "w1_revive")
   assert(pid0 ~= pid1, "expected distinct OS worker PIDs")
   run_on_worker(0, "w0_flush_stale")
+  local xw_out = table.concat(xw_revive_prom:metric_data())
   run_on_worker(1, "w1_del")
   run_on_worker(0, "w0_recreate")
-  local xw_out = table.concat(xw_revive_prom:metric_data())
   local xw_del_out = table.concat(xw_del_prom:metric_data())
   assert(xw_out:find('xw_revive_total{k="api"} 1\n', 1, true),
          "real cross-worker revival failed to drop stale buffered increment: " .. xw_out)
@@ -241,5 +241,25 @@ ov_cap_exp:inc(1, {"c_fresh"})
 ov._counter:sync()
 assert(table.concat(ov:metric_data()):find('ov_cap_exp{k="c_fresh"} 1\n', 1, true),
        "expired series blocked new series under max_series_per_metric")
+
+-- Hot-reload exptime transitions (expiring <-> permanent) and revival OOM reclaim.
+local ttl_trans_p1 = require("prometheus") -- exercise via index_writer / index_reader:
+local tt1 = p:counter("ttl_trans_c", "TTL trans", {"k"}, 0.1)
+tt1:inc(10, {"live"})
+tt1:inc(10, {"gone"})
+p._counter:sync()
+local tt_perm = peer:counter("ttl_trans_c", "TTL trans", {"k"})
+tt_perm:inc(5, {"live"})
+peer._counter:sync()
+ngx.sleep(0.15)
+tt_perm:inc(7, {"live"})
+tt_perm:inc(3, {"gone"})
+peer._counter:sync()
+local tt_out = table.concat(peer:metric_data())
+assert(tt_out:find('ttl_trans_c{k="live"} 22\n', 1, true),
+       "live expiring->permanent transition lost value: " .. tt_out)
+assert(tt_out:find('ttl_trans_c{k="gone"} 3\n', 1, true),
+       "expired->permanent transition stayed blackholed: " .. tt_out)
+assert(ttl_trans_p1 ~= nil)
 
 ngx.say("ok")

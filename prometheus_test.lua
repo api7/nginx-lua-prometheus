@@ -1664,6 +1664,76 @@ function TestPrometheus:testOnDemandExpiryReclaimFreeStackAndLabelTypeGuard()
   ngx.shared.reclaim_metrics = nil
 end
 
+function TestPrometheus.testExptimeTransitionsRevivalOOMAndInitOptionValidation()
+  -- 1. Init option boundary validation (NaN, Inf, <=0, non-numeric)
+  luaunit.assertErrorMsgContains("lookup_max_size", function()
+    require("prometheus").init("metrics", {lookup_max_size = 0 / 0})
+  end)
+  luaunit.assertErrorMsgContains("max_series_per_metric", function()
+    require("prometheus").init("metrics", {max_series_per_metric = 0})
+  end)
+  luaunit.assertErrorMsgContains("remove_expired_keys_interval", function()
+    require("prometheus").init("metrics", {remove_expired_keys_interval = 1 / 0})
+  end)
+
+  -- 2. Reload exptime > 0 -> nil (live upgrades in-place, expired resets cleanly)
+  local t = 3000
+  local d = setmetatable({
+    cap_bytes = 1048576,
+    free_bytes = 1048576,
+    now_fn = function() return t end,
+  }, SimpleDict)
+  ngx.shared.ttl_tx_metrics = d
+  local orig_now = ngx.now
+  ngx.now = function() return t end
+
+  local p_exp = require("prometheus").init("ttl_tx_metrics")
+  local c_exp = p_exp:counter("reload_ttl_c", "TTL transition", {"k"}, 2)
+  c_exp:inc(10, {"live"})
+  c_exp:inc(10, {"expired"})
+  p_exp._counter:sync()
+
+  local p_perm = require("prometheus").init("ttl_tx_metrics")
+  local c_perm = p_perm:counter("reload_ttl_c", "TTL transition", {"k"})
+  c_perm:inc(5, {"live"}) -- upgrades "live" to permanent before TTL expires
+  p_perm._counter:sync()
+  t = 3005 -- "expired" lease is now past 2s TTL
+  c_perm:inc(7, {"live"})
+  c_perm:inc(3, {"expired"})
+  p_perm._counter:sync()
+  local s = parse_samples(p_perm)
+  luaunit.assertEquals(s['reload_ttl_c{k="live"}'], 22)
+  luaunit.assertEquals(s['reload_ttl_c{k="expired"}'], 3)
+
+  -- 3. Reload permanent -> exptime=2 attaches lease and expires after 2s
+  local p_exp2 = require("prometheus").init("ttl_tx_metrics")
+  local c_exp2 = p_exp2:counter("reload_ttl_c", "TTL transition", {"k"}, 2)
+  c_exp2:inc(1, {"live"})
+  p_exp2._counter:sync()
+  t = 3010
+  luaunit.assertNil(parse_samples(p_exp2)['reload_ttl_c{k="live"}'])
+
+  -- 4. Revival of cached series under genuine OOM routes to __overflow__ + callback
+  local cb_hits = 0
+  local p_ov = require("prometheus").init("ttl_tx_metrics", {
+    on_full = "overflow",
+    on_full_callback = function() cb_hits = cb_hits + 1 end,
+  })
+  local c_ov = p_ov:counter("rev_oom_c", "Rev OOM", {"k"}, 2)
+  c_ov:inc(4, {"seen"})
+  p_ov._counter:sync()
+  t = 3015 -- "seen" expired, still cached in c_ov.lookup
+  d.no_memory = true
+  c_ov:inc(9, {"seen"})
+  d.no_memory = false
+  p_ov._counter:sync()
+  luaunit.assertEquals(parse_samples(p_ov)['rev_oom_c{k="__overflow__"}'], 9)
+  luaunit.assertTrue(cb_hits >= 1)
+
+  ngx.now = orig_now
+  ngx.shared.ttl_tx_metrics = nil
+end
+
 TestKeyIndex = {}
 function TestKeyIndex:setUp()
   self.dict = setmetatable({}, SimpleDict)

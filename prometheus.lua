@@ -25,6 +25,7 @@ local error = error
 local type = type
 local pairs = pairs
 local ipairs = ipairs
+local pcall = pcall
 local tonumber = tonumber
 local tostring = tostring
 local setmetatable = setmetatable
@@ -436,6 +437,20 @@ local function resolve_series(self, label_values)
                 self.lookup_cold[ckey] = nil
                 entry = nil
               else
+                if store.on_full_callback and is_capacity_error(lerr) then
+                  pcall(store.on_full_callback, lerr or ERR_MSG_LRU_EVICTION)
+                end
+                if parent.on_full == "overflow" and self.label_count > 0
+                    and is_capacity_error(lerr) then
+                  if not self._overflow_entry
+                      or self._dict:get(self._overflow_entry.skey) == nil then
+                    ensure_overflow_entry(parent, self)
+                  end
+                  if self._overflow_entry then
+                    parent:record_overflow(self.name)
+                    return self._overflow_entry, nil
+                  end
+                end
                 return nil, lerr or ERR_MSG_LRU_EVICTION
               end
             else
@@ -463,7 +478,8 @@ local function resolve_series(self, label_values)
     elseif not entry.is_overflow then
       now = ngx.now()
       if now >= entry.check_at then
-        if self._dict:get(entry.skey) == nil then
+        local sval = self._dict:get(entry.skey)
+        if sval == nil or string_byte(sval, 8) == 1 then
           self.lookup[ckey] = nil
           self.lookup_cold[ckey] = nil
           entry = nil
@@ -551,7 +567,9 @@ local function resolve_live_gauge_entry(self, label_values)
       return nil
     end
   end
-  if self._dict:get(entry.skey) == nil then
+  local sval = self._dict:get(entry.skey)
+  if sval == nil or (not (self.exptime and self.exptime > 0)
+      and not entry.is_overflow and string_byte(sval, 8) == 1) then
     self.lookup = {}
     self.lookup_cold = {}
     self.lookup_size = 0
@@ -935,19 +953,38 @@ function Prometheus.init(dict_name, options_or_prefix)
       DEFAULT_ERROR_METRIC_NAME
     self.sync_interval = options_or_prefix.sync_interval or
       DEFAULT_SYNC_INTERVAL
-    self.lookup_max_size = options_or_prefix.lookup_max_size or
-      DEFAULT_LOOKUP_MAX_SIZE
-    local interval = options_or_prefix.remove_expired_keys_interval or
-      MAX_REMOVE_EXPIRED_KEYS_INTERVAL
-    self.remove_expired_keys_interval =
-      math_min(interval, MAX_REMOVE_EXPIRED_KEYS_INTERVAL)
+    if options_or_prefix.lookup_max_size ~= nil then
+      local lms = tonumber(options_or_prefix.lookup_max_size)
+      if not lms or lms ~= lms or lms <= 0 or lms == math_huge then
+        error("expect lookup_max_size to be a positive number", 2)
+      end
+      self.lookup_max_size = lms
+    else
+      self.lookup_max_size = DEFAULT_LOOKUP_MAX_SIZE
+    end
+    if options_or_prefix.remove_expired_keys_interval ~= nil then
+      local interval = tonumber(options_or_prefix.remove_expired_keys_interval)
+      if not interval or interval ~= interval or math_abs(interval) == math_huge then
+        error("expect remove_expired_keys_interval to be a finite number", 2)
+      end
+      self.remove_expired_keys_interval =
+        math_min(interval, MAX_REMOVE_EXPIRED_KEYS_INTERVAL)
+    else
+      self.remove_expired_keys_interval = MAX_REMOVE_EXPIRED_KEYS_INTERVAL
+    end
     self.auto_flush_expired = options_or_prefix.auto_flush_expired ~= false
     self.on_full = options_or_prefix.on_full or "drop_new"
     if self.on_full ~= "drop_new" and self.on_full ~= "overflow" then
       error("Invalid on_full option '" .. tostring(self.on_full) ..
         "': expected 'drop_new' or 'overflow'", 2)
     end
-    self.max_series_per_metric = options_or_prefix.max_series_per_metric
+    if options_or_prefix.max_series_per_metric ~= nil then
+      local mspm = tonumber(options_or_prefix.max_series_per_metric)
+      if not mspm or mspm ~= mspm or mspm < 1 or mspm == math_huge then
+        error("expect max_series_per_metric to be a positive number >= 1", 2)
+      end
+      self.max_series_per_metric = math_floor(mspm)
+    end
     watermark_free_ratio = options_or_prefix.watermark_free_ratio
     on_full_callback = options_or_prefix.on_full_callback
   else
@@ -1262,8 +1299,8 @@ function Prometheus:metric_data(options)
       local sid_bytes = encode_u48(sid)
       local sval = dict:get(kp .. "S" .. sid_bytes)
       if sval then
-        local _, max_slot, has_exp, mname, lsuf = unpack_srecord(sval)
-        if mname ~= self.error_metric_name then
+        local rpos, max_slot, has_exp, mname, lsuf = unpack_srecord(sval)
+        if rpos and mname ~= self.error_metric_name then
           if not has_exp or dict:get(kp .. "L" .. sid_bytes) ~= nil then
             if not label_filter or matches_label_filter(lsuf, label_filter) then
               local list = grouped[mname]
