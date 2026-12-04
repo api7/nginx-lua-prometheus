@@ -186,11 +186,14 @@ local function format_label_suffix(label_names, label_values)
   end
   for i = 1, count do
     local raw = label_values[i]
+    local raw_type = type(raw)
     local val_str
-    if type(raw) == "string" then
+    if raw_type == "string" then
       val_str = sanitize_and_escape_label(raw)
-    else
+    elseif raw_type == "number" or raw_type == "boolean" then
       val_str = tostring(raw)
+    else
+      val_str = sanitize_and_escape_label(tostring(raw))
     end
     label_parts_scratch[i] = label_names[i] .. '="' .. val_str .. '"'
   end
@@ -224,19 +227,42 @@ end
 local function construct_le_suffixes(buckets)
   local max_order = 1
   local max_precision = 1
+  local use_fmt = true
   for _, bucket in ipairs(buckets) do
     assert(type(bucket) == "number", "bucket boundaries should be numeric")
     local bucket_str = string_format("%f", bucket)
     local as_string = ngx_re_gsub(bucket_str, "0*$", "", "jo")
     local dot_idx = string_find(as_string, ".", 1, true)
+    if not dot_idx then
+      use_fmt = false
+      break
+    end
     max_order = math_max(max_order, dot_idx - 1)
     max_precision = math_max(max_precision, #as_string - dot_idx)
   end
-  local fmt = "%0" .. (max_order + max_precision + 1) .. "." .. max_precision .. "f"
+
+  local width = max_order + max_precision + 1
   local suffixes = {}
+  if use_fmt and width < 100 and max_precision < 100 then
+    local fmt = "%0" .. width .. "." .. max_precision .. "f"
+    local prev_num
+    local distinct = true
+    for i, bucket in ipairs(buckets) do
+      local num = tonumber(fmt:format(bucket))
+      if not num or (bucket ~= 0 and num == 0) or (prev_num and num <= prev_num) then
+        distinct = false
+        break
+      end
+      prev_num = num
+      suffixes[i] = 'le="' .. tostring(num) .. '"}'
+    end
+    if distinct then
+      return suffixes
+    end
+  end
+
   for i, bucket in ipairs(buckets) do
-    local canonical = tostring(tonumber(fmt:format(bucket)))
-    suffixes[i] = 'le="' .. canonical .. '"}'
+    suffixes[i] = 'le="' .. tostring(bucket) .. '"}'
   end
   return suffixes
 end
@@ -283,27 +309,46 @@ local function build_worker_cache_key(self, label_values)
   return table_concat(cache_key_scratch, "", 1, k)
 end
 
+local function invalidate_parent_lookups(parent)
+  for _, m in pairs(parent.registry) do
+    m.lookup = {}
+    m.lookup_cold = {}
+    m.lookup_size = 0
+  end
+  parent._seen_del_ver = parent.dict:get(parent.key_index.del_ver_key) or 0
+end
+
 local function ensure_overflow_entry(parent, metric)
   if parent.on_full ~= "overflow" or metric.label_count <= 0 then
     return
   end
+  metric._overflow_entry = nil
   local ov_labels = {}
   for i = 1, metric.label_count do
     ov_labels[i] = "__overflow__"
   end
+  local ov_ckey = build_worker_cache_key(metric, ov_labels)
   local ov_suffix = format_label_suffix(metric.label_names, ov_labels)
+  metric._overflow_ckey = ov_ckey
+  metric._overflow_suffix = ov_suffix
   -- Never preallocate slot 0 for __overflow__ so unused metrics never emit
-  -- phantom `__overflow__ 0` samples.
-  local ov_sid, ov_sb = parent.key_index:get_or_create(
-    metric.name, ov_suffix, metric.max_slot, nil, ERR_MSG_LRU_EVICTION, nil, false)
-  if ov_sid then
+  -- phantom `__overflow__ 0` samples; bypass soft watermark so the overflow
+  -- sink remains creatable when the dictionary enters its reserved headroom.
+  local spec = {
+    metric_name = metric.name,
+    label_suffix = ov_suffix,
+    max_slot = metric.max_slot,
+    prealloc_slot0 = false,
+    bypass_watermark = true,
+  }
+  parent.key_index:add(spec, ERR_MSG_LRU_EVICTION, nil)
+  if spec.sid then
     local kp = parent.key_index.kp
-    metric._overflow_suffix = ov_suffix
     metric._overflow_entry = {
-      sid = ov_sid,
-      sid_bytes = ov_sb,
-      vkey0 = kp .. "V" .. ov_sb .. SLOT_BYTES[0],
-      skey = kp .. "S" .. ov_sb,
+      sid = spec.sid,
+      sid_bytes = spec.sid_bytes,
+      vkey0 = kp .. "V" .. spec.sid_bytes .. SLOT_BYTES[0],
+      skey = kp .. "S" .. spec.sid_bytes,
       check_at = 0,
       lease_until = 0,
       is_overflow = true,
@@ -331,6 +376,16 @@ local function resolve_series(self, label_values)
     end
   end
 
+  if parent.on_full == "overflow" and self.label_count > 0
+      and ckey == self._overflow_ckey then
+    if not self._overflow_entry or self._dict:get(self._overflow_entry.skey) == nil then
+      ensure_overflow_entry(parent, self)
+    end
+    if self._overflow_entry then
+      return self._overflow_entry, nil
+    end
+  end
+
   local entry = self.lookup[ckey]
   if not entry then
     entry = self.lookup_cold[ckey]
@@ -349,22 +404,35 @@ local function resolve_series(self, label_values)
   if entry then
     if not entry.is_overflow and self.exptime and self.exptime > 0 then
       now = ngx.now()
+      local is_gauge = (self.typ == TYPE_GAUGE)
       local guard = math_max(parent.sync_interval * 2, 1)
-      if now >= entry.check_at or (now + guard >= entry.lease_until) then
+      if is_gauge or now >= entry.check_at or (now + guard >= entry.lease_until) then
         if self._dict:get(entry.skey) == nil then
           self.lookup[ckey] = nil
           self.lookup_cold[ckey] = nil
           entry = nil
         else
-          if now + guard >= entry.lease_until then
-            local lok, lerr = resty_counter_lib.renew_or_revive_lease(
-              self._dict, entry.sid_bytes, self.exptime, self.max_slot, store.kp)
+          if is_gauge or (now + guard >= entry.lease_until) then
+            local lok, lerr, revived = store:renew_or_revive_lease(
+              entry.sid_bytes, self.exptime, self.max_slot)
             if not lok then
-              return nil, lerr or ERR_MSG_LRU_EVICTION
+              if lerr == "reclaimed" then
+                self.lookup[ckey] = nil
+                self.lookup_cold[ckey] = nil
+                entry = nil
+              else
+                return nil, lerr or ERR_MSG_LRU_EVICTION
+              end
+            else
+              if revived and parent._counter then
+                parent._counter:discard_sid(entry.sid, self.max_slot)
+              end
+              entry.lease_until = now + self.exptime
             end
-            entry.lease_until = now + self.exptime
           end
-          entry.check_at = now + self._alive_check_step
+          if entry then
+            entry.check_at = now + self._alive_check_step
+          end
         end
       end
     end
@@ -374,13 +442,16 @@ local function resolve_series(self, label_values)
   end
 
   local label_suffix = format_label_suffix(self.label_names, label_values)
-  local sid, sid_bytes, store_err = store:get_or_create(
+  local sid, sid_bytes, store_err, revived = store:get_or_create(
     self.name, label_suffix, self.max_slot, self.exptime,
     ERR_MSG_LRU_EVICTION, self.max_series, self.typ ~= TYPE_GAUGE)
+  if revived and sid and parent._counter then
+    parent._counter:discard_sid(sid, self.max_slot)
+  end
 
   if not sid then
-    if parent.on_full == "overflow" and self._overflow_entry then
-      if self._dict:get(self._overflow_entry.skey) == nil then
+    if parent.on_full == "overflow" and self.label_count > 0 then
+      if not self._overflow_entry or self._dict:get(self._overflow_entry.skey) == nil then
         ensure_overflow_entry(parent, self)
       end
       if self._overflow_entry then
@@ -459,18 +530,10 @@ local function inc_gauge(self, value, label_values)
     return
   end
 
-  if not entry.is_overflow and self.exptime and self.exptime > 0 then
-    local lok, lerr = resty_counter_lib.renew_or_revive_lease(
-      self._dict, entry.sid_bytes, self.exptime, 0, self._store.kp)
-    if not lok then
-      self._log_error_kv(self.name, num, lerr or ERR_MSG_LRU_EVICTION)
-      return
-    end
-    entry.lease_until = ngx.now() + self.exptime
-  end
-
   local _, ierr, forcible = self._dict:incr(entry.vkey0, num, 0)
-  if ierr or forcible then
+  if self._dict:get(entry.skey) == nil then
+    self._dict:delete(entry.vkey0)
+  elseif ierr or forcible then
     self._log_error_kv(self.name, num, ierr or ERR_MSG_LRU_EVICTION)
   end
 end
@@ -491,18 +554,10 @@ local function set_gauge(self, value, label_values)
     return
   end
 
-  if not entry.is_overflow and self.exptime and self.exptime > 0 then
-    local lok, lerr = resty_counter_lib.renew_or_revive_lease(
-      self._dict, entry.sid_bytes, self.exptime, 0, self._store.kp)
-    if not lok then
-      self._log_error_kv(self.name, num, lerr or ERR_MSG_LRU_EVICTION)
-      return
-    end
-    entry.lease_until = ngx.now() + self.exptime
-  end
-
   local _, serr, forcible = self._dict:set(entry.vkey0, num)
-  if serr or forcible then
+  if self._dict:get(entry.skey) == nil then
+    self._dict:delete(entry.vkey0)
+  elseif serr or forcible then
     self._log_error_kv(self.name, num, serr or ERR_MSG_LRU_EVICTION)
   end
 end
@@ -633,9 +688,11 @@ local function del_metric_series(self, label_values)
     end
   end
 
-  self.lookup = {}
-  self.lookup_cold = {}
-  self.lookup_size = 0
+  if self.is_error_metric and self.label_count == 0 then
+    self._dict:delete(self.name)
+    invalidate_parent_lookups(self.parent)
+    return
+  end
 
   local label_suffix = format_label_suffix(self.label_names, label_values)
   local rerr = self._store:remove_series(
@@ -643,7 +700,7 @@ local function del_metric_series(self, label_values)
   if self._overflow_suffix and label_suffix == self._overflow_suffix then
     ensure_overflow_entry(self.parent, self)
   end
-  self.parent._seen_del_ver = self._dict:get(self._store.del_ver_key) or 0
+  invalidate_parent_lookups(self.parent)
   if rerr then
     self._log_error(rerr)
   end
@@ -661,6 +718,12 @@ local function reset_metric(self)
     end
   end
 
+  if self.is_error_metric and self.label_count == 0 then
+    self._dict:delete(self.name)
+    invalidate_parent_lookups(self.parent)
+    return
+  end
+
   local rerr = self._store:remove_metric(self.name)
   if rerr then
     self._log_error(rerr)
@@ -668,10 +731,7 @@ local function reset_metric(self)
   if self.parent.on_full == "overflow" and self.label_count > 0 then
     ensure_overflow_entry(self.parent, self)
   end
-  self.parent._seen_del_ver = self._dict:get(self._store.del_ver_key) or 0
-  self.lookup = {}
-  self.lookup_cold = {}
-  self.lookup_size = 0
+  invalidate_parent_lookups(self.parent)
 end
 
 local function register(self, name, help, label_names, buckets, typ, exptime)
@@ -811,6 +871,10 @@ function Prometheus.init(dict_name, options_or_prefix)
       math_min(interval, MAX_REMOVE_EXPIRED_KEYS_INTERVAL)
     self.auto_flush_expired = options_or_prefix.auto_flush_expired ~= false
     self.on_full = options_or_prefix.on_full or "drop_new"
+    if self.on_full ~= "drop_new" and self.on_full ~= "overflow" then
+      error("Invalid on_full option '" .. tostring(self.on_full) ..
+        "': expected 'drop_new' or 'overflow'", 2)
+    end
     self.max_series_per_metric = options_or_prefix.max_series_per_metric
     watermark_free_ratio = options_or_prefix.watermark_free_ratio
     on_full_callback = options_or_prefix.on_full_callback
@@ -950,7 +1014,11 @@ local function matches_label_filter(key, filter)
     return true
   end
 
-  local start = key:find("{", 1, true) + 1
+  local brace = key:find("{", 1, true)
+  if not brace then
+    return true
+  end
+  local start = brace + 1
   while true do
     local value_open = key:find('="', start, true)
     if not value_open then
@@ -1108,6 +1176,7 @@ function Prometheus:metric_data(options)
 
   local max_pos = store:get_max_pos()
   local grouped = {}
+  local grouped_idx_by_lsuf = {}
   local grouped_max_slot = {}
   local peer_names = nil
   local seen_sid = {}
@@ -1125,9 +1194,12 @@ function Prometheus:metric_data(options)
           if not has_exp or dict:get(kp .. "L" .. sid_bytes) ~= nil then
             if not label_filter or matches_label_filter(lsuf, label_filter) then
               local list = grouped[mname]
+              local idx_map = grouped_idx_by_lsuf[mname]
               if not list then
                 list = {}
+                idx_map = {}
                 grouped[mname] = list
+                grouped_idx_by_lsuf[mname] = idx_map
                 grouped_max_slot[mname] = max_slot
                 if not self.registry[mname] then
                   if not peer_names then
@@ -1138,7 +1210,19 @@ function Prometheus:metric_data(options)
               elseif max_slot > (grouped_max_slot[mname] or 0) then
                 grouped_max_slot[mname] = max_slot
               end
-              list[#list + 1] = { sid_bytes = sid_bytes, lsuf = lsuf }
+              local existing_idx = idx_map[lsuf]
+              if not existing_idx then
+                local new_idx = #list + 1
+                idx_map[lsuf] = new_idx
+                list[new_idx] = { sid = sid, sid_bytes = sid_bytes, lsuf = lsuf }
+              else
+                local prev = list[existing_idx]
+                local dkey = kp .. "D" .. mname .. "\0" .. lsuf
+                local canonical = (#dkey <= 65535) and dict:get(dkey) or nil
+                if canonical == sid or (canonical ~= prev.sid and sid > prev.sid) then
+                  list[existing_idx] = { sid = sid, sid_bytes = sid_bytes, lsuf = lsuf }
+                end
+              end
             end
           end
         end
@@ -1155,6 +1239,7 @@ function Prometheus:metric_data(options)
       local series_list = grouped[mname]
       local m = self.registry[mname]
       if series_list and m then
+        store:put_metric_meta(m.name, m.typ, m.help, m.le_suffixes, true)
         out_n = emit_metric_family(self, m, series_list, output, out_n)
       end
     end
@@ -1188,13 +1273,15 @@ function Prometheus:metric_data(options)
     local err_val, gerr = dict:get(self.error_metric_name)
     if err_val ~= nil then
       local em = self.registry[self.error_metric_name]
-      if em and em.help then
+      if em then
+        if em.help then
+          out_n = out_n + 1
+          output[out_n] = "# HELP " .. prefix .. self.error_metric_name
+                          .. " " .. em.help .. "\n"
+        end
         out_n = out_n + 1
-        output[out_n] = "# HELP " .. prefix .. self.error_metric_name
-                        .. " " .. em.help .. "\n"
+        output[out_n] = "# TYPE " .. prefix .. self.error_metric_name .. " counter\n"
       end
-      out_n = out_n + 1
-      output[out_n] = "# TYPE " .. prefix .. self.error_metric_name .. " counter\n"
       out_n = out_n + 1
       output[out_n] = prefix .. error_name .. " " .. tostring(err_val) .. "\n"
     elseif type(gerr) == "string" then
@@ -1210,9 +1297,12 @@ function Prometheus:collect(options)
   ngx.print(self:metric_data(options))
 end
 
-function Prometheus:record_overflow(metric_name)
-  self.dict:incr(self.error_metric_name, 1, 0)
-  self.dict:incr(KEY_INDEX_PREFIX .. "overflow:" .. metric_name, 1, 0)
+function Prometheus:record_overflow(_)
+  if self._counter then
+    self._counter:incr(self.error_metric_name, 1)
+  else
+    self.dict:incr(self.error_metric_name, 1, 0)
+  end
 end
 
 function Prometheus:stats()

@@ -7,6 +7,7 @@ local setmetatable = setmetatable
 local tonumber = tonumber
 local math_floor = math.floor
 local string_char = string.char
+local string_sub = string.sub
 
 local clear_tab
 do
@@ -52,39 +53,6 @@ local mt = { __index = _M }
 local state_by_dict = {}
 local timer_started = {}
 
-local function renew_or_revive_lease(dict, sid_bytes, exptime, max_slot, kp)
-  kp = kp or "\255"
-  local lkey = kp .. "L" .. sid_bytes
-  if dict:get(lkey) ~= nil then
-    local ok, err = dict:expire(lkey, exptime)
-    if ok then
-      return true, nil
-    end
-    if err ~= "not found" then
-      ngx.log(ngx.ERR, "error renewing lease in shdict: ", err)
-      return false, err
-    end
-  end
-
-  -- Lease had already expired (or was evicted): clear stale value slots before
-  -- reviving the lease so expired counters/histograms restart cleanly from 0.
-  local vprefix = kp .. "V" .. sid_bytes
-  for s = 0, (max_slot or 0) do
-    dict:delete(vprefix .. SLOT_BYTES[s])
-  end
-
-  local set_fn = dict.safe_set or dict.set
-  local ok, err, forcible = set_fn(dict, lkey, 1, exptime)
-  if forcible or not ok then
-    local msg = err or "lru eviction"
-    ngx.log(ngx.ERR, "error setting lease in shdict: ", msg)
-    return false, msg
-  end
-  return true, nil
-end
-
-_M.renew_or_revive_lease = renew_or_revive_lease
-
 local alive_sids = {}
 
 local function cache_sid_bytes(st, sid, sb)
@@ -107,8 +75,10 @@ local function sync(_, self)
   local err, forcible
 
   -- Keep shared control counters warm in the shdict LRU queue
-  dict:get("__ngx_prom__v2_next_sid")
-  dict:get("__ngx_prom__v2_max_pos")
+  local cp = st.ctl_prefix
+  dict:get(cp .. "v2_next_sid")
+  dict:get(cp .. "v2_max_pos")
+  dict:get(cp .. "v2_del_ver")
 
   clear_tab(alive_sids)
 
@@ -144,14 +114,19 @@ local function sync(_, self)
     if alive then
       local vkey = kp .. "V" .. sb .. SLOT_BYTES[slot]
       _, err, forcible = dict:incr(vkey, step, 0)
-      if forcible then
-        ngx.log(ngx.ERR, "increasing slot counter in shdict: lru eviction: sid=", sid)
-        ok = false
-      end
-      if err then
-        ngx.log(ngx.ERR, "error increasing slot counter in shdict: sid=", sid,
-          ", err: ", err)
-        ok = false
+      if dict:get(kp .. "S" .. sb) == nil then
+        dict:delete(vkey)
+        alive_sids[sid] = false
+      else
+        if forcible then
+          ngx.log(ngx.ERR, "increasing slot counter in shdict: lru eviction: sid=", sid)
+          ok = false
+        end
+        if err then
+          ngx.log(ngx.ERR, "error increasing slot counter in shdict: sid=", sid,
+            ", err: ", err)
+          ok = false
+        end
       end
     end
   end
@@ -197,9 +172,11 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp)
 
   local st = state_by_dict[shdict_name]
   if not st or st.dict ~= cur_dict then
+    local eff_kp = kp or "\255"
     st = {
       dict = cur_dict,
-      kp = kp or "\255",
+      kp = eff_kp,
+      ctl_prefix = (eff_kp == "\255") and "__ngx_prom__" or string_sub(eff_kp, 1, -2),
       increments = {},
       slot_increments = {},
       leases = {},
@@ -227,8 +204,12 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp)
     end
     if not timer_started[shdict_name] then
       ngx.log(ngx.DEBUG, "start timer for shdict ", shdict_name, " on worker ", id)
-      ngx.timer.every(sync_interval, sync, self)
-      timer_started[shdict_name] = true
+      local ok, err = ngx.timer.every(sync_interval, sync, self)
+      if ok then
+        timer_started[shdict_name] = true
+      else
+        ngx.log(ngx.ERR, "failed to start counter sync timer: ", err)
+      end
     end
   end
 
@@ -259,6 +240,14 @@ function _M:touch_lease(sid, exptime, sid_bytes)
     cache_sid_bytes(self.state, sid, sid_bytes)
   end
   self.leases[sid] = exptime
+end
+
+function _M:discard_sid(sid, max_slot)
+  local base = sid * 256
+  for s = 0, (max_slot or 0) do
+    self.slot_increments[base + s] = nil
+  end
+  self.leases[sid] = nil
 end
 
 function _M:incr(key, step, exptime)

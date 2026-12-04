@@ -113,6 +113,59 @@ local ov_out = table.concat(ov:metric_data())
 assert(ov_out:find('ov_real{k="__overflow__"} 2\n', 1, true),
        "overflow aggregation failed in real OpenResty")
 
+-- Expiring overflow metric must keep __overflow__ monotonic even if client sends "__overflow__".
+local ov_exp = ov:counter("ov_exp_real", "Expiring overflow", {"k"}, 0.05)
+for i = 1, 4 do
+  ov_exp:inc(1, {"e" .. i})
+end
+ov_exp:inc(10, {"__overflow__"})
+ov._counter:sync()
+ngx.sleep(0.08)
+ov_exp:inc(5, {"__overflow__"})
+ov._counter:sync()
+assert(table.concat(ov:metric_data()):find('ov_exp_real{k="__overflow__"} 17\n', 1, true),
+       "expiring overflow metric lost monotonicity on direct __overflow__ label")
+
+-- Cross-worker sibling counter del() must not mask invalidation on peer writer.
+local wc_a = p:counter("xdel_ca", "Cross counter A", {"k"})
+local wc_b = p:counter("xdel_cb", "Cross counter B", {"k"})
+local rc_b = peer:counter("xdel_cb", "Cross counter B", {"k"})
+wc_a:inc(1, {"y"})
+wc_b:inc(7, {"x"})
+p._counter:sync()
+rc_b:del({"x"})
+wc_a:del({"y"})
+wc_b:inc(3, {"x"})
+p._counter:sync()
+assert(table.concat(peer:metric_data()):find('xdel_cb{k="x"} 3\n', 1, true),
+       "sibling del() masked cross-worker counter invalidation")
+
+-- Small 64k lua_shared_dict must accept initial series and protect core metrics via watermark.
+if tiny_64k_prom then
+  local tc = tiny_64k_prom:counter("tiny_c", "Tiny 64k counter", {"k"})
+  tc:inc(1, {"core"})
+  for i = 1, 500 do
+    tc:inc(1, {"flood_" .. i})
+  end
+  tiny_64k_prom._counter:sync()
+  local tout = table.concat(tiny_64k_prom:metric_data())
+  assert(tout:find('tiny_c{k="core"} 1\n', 1, true),
+         "64k shared_dict rejected or evicted initial core series")
+end
+
+-- Hot-reload migration from v1 flat shared_dict must clear v1 keys and record v2 cleanly.
+if mig_v1_prom then
+  assert(ngx.shared.mig_v1_metrics:get("legacy_v1") == nil,
+         "v1 legacy key survived hot-reload migration")
+  assert(ngx.shared.mig_v1_metrics:get("__ngx_prom__schema_ver") == 2,
+         "v2 schema_ver was not stamped during migration")
+  local mc = mig_v1_prom:counter("post_mig", "Post migration")
+  mc:inc(4)
+  mig_v1_prom._counter:sync()
+  assert(table.concat(mig_v1_prom:metric_data()):find("post_mig 4\n", 1, true),
+         "post-migration v2 counter failed")
+end
+
 -- Reader and writer can register different metric families in the same dict.
 local owned = p:gauge("writer_only", "Writer-only metric", {"instance_id"})
 owned:set(11, {"old"})

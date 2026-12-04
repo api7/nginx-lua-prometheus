@@ -18,6 +18,10 @@ local function is_forcible_kv(self, k, v)
   return false
 end
 
+local function dict_now(self)
+  return self.now_fn and self.now_fn() or os.time()
+end
+
 function SimpleDict:set(k, v, exptime)
   local forcible = is_forcible_kv(self, k, v)
   if not self.dict then
@@ -26,7 +30,7 @@ function SimpleDict:set(k, v, exptime)
   if v == nil then
     self.dict[k] = nil
   else
-    local expired = exptime and exptime > 0 and (os.time() + exptime) or nil
+    local expired = exptime and exptime > 0 and (dict_now(self) + exptime) or nil
     self.dict[k] = {value = v, expired = expired}
   end
   return true, nil, forcible
@@ -69,7 +73,7 @@ function SimpleDict:get(k)
     self.dict = {}
   end
   local e = self.dict[k]
-  if not e or (e["expired"] and e["expired"] < os.time()) then
+  if not e or (e["expired"] and e["expired"] < dict_now(self)) then
     return nil, nil
   end
   return e["value"], nil
@@ -80,7 +84,7 @@ function SimpleDict:get_stale(k)
   if not e then
     return nil
   end
-  return e.value, nil, e.expired ~= nil and e.expired < os.time()
+  return e.value, nil, e.expired ~= nil and e.expired < dict_now(self)
 end
 
 function SimpleDict:delete(k)
@@ -93,8 +97,18 @@ function SimpleDict:expire(k, exptime)
   if not self.dict or not self.dict[k] then
     return nil, "not found"
   end
-  self.dict[k]["expired"] = exptime ~= 0 and (os.time() + exptime) or nil
+  self.dict[k]["expired"] = exptime ~= 0 and (dict_now(self) + exptime) or nil
   return true
+end
+
+function SimpleDict:flush_all()
+  if not self.dict then
+    return
+  end
+  local past = dict_now(self) - 1
+  for _, v in pairs(self.dict) do
+    v["expired"] = past
+  end
 end
 
 function SimpleDict:flush_expired(n)
@@ -102,7 +116,7 @@ function SimpleDict:flush_expired(n)
     self.dict = {}
   end
   local flushed = 0
-  local now = os.time()
+  local now = dict_now(self)
   for k, v in pairs(self.dict) do
     if v["expired"] and v["expired"] < now then
       self.dict[k] = nil
@@ -142,7 +156,7 @@ function SimpleDict:ttl(k)
   if not e["expired"] then
     return 0
   end
-  return e["expired"] - os.time()
+  return e["expired"] - dict_now(self)
 end
 
 local function sleep(n)
@@ -885,9 +899,9 @@ function TestPrometheus:testCustomBucketer1()
   local s = parse_samples(self.p)
   luaunit.assertEquals(s['l1_bucket{le="0.3"}'], 0)
   luaunit.assertEquals(s['l1_bucket{le="0.4"}'], 1)
-  luaunit.assertEquals(s['l3_bucket{var="ok",le="1"}'] or s['l3_bucket{var="ok",le="1.0"}'], 1)
-  luaunit.assertEquals(s['l3_bucket{var="ok",le="2"}'] or s['l3_bucket{var="ok",le="2.0"}'], 2)
-  luaunit.assertEquals(s['l3_bucket{var="ok",le="3"}'] or s['l3_bucket{var="ok",le="3.0"}'], 2)
+  luaunit.assertEquals(s['l3_bucket{var="ok",le="1"}'], 1)
+  luaunit.assertEquals(s['l3_bucket{var="ok",le="2"}'], 2)
+  luaunit.assertEquals(s['l3_bucket{var="ok",le="3"}'], 2)
   luaunit.assertEquals(s['l3_bucket{var="ok",le="+Inf"}'], 2)
   luaunit.assertEquals(s['l3_count{var="ok"}'], 2)
   luaunit.assertEquals(s['l3_sum{var="ok"}'], 2.151)
@@ -904,10 +918,8 @@ function TestPrometheus:testCustomBucketer2()
   local s = parse_samples(self.p)
   luaunit.assertEquals(
     s['l3_bucket{var="ok",le="5e-06"}'] or s['l3_bucket{var="ok",le="0.000005"}'], 1)
-  luaunit.assertEquals(
-    s['l3_bucket{var="ok",le="5"}'] or s['l3_bucket{var="ok",le="5.0"}'], 2)
-  luaunit.assertEquals(
-    s['l3_bucket{var="ok",le="50000"}'] or s['l3_bucket{var="ok",le="50000.0"}'], 3)
+  luaunit.assertEquals(s['l3_bucket{var="ok",le="5"}'], 2)
+  luaunit.assertEquals(s['l3_bucket{var="ok",le="50000"}'], 3)
   luaunit.assertEquals(s['l3_bucket{var="ok",le="+Inf"}'], 4)
   luaunit.assertEquals(s['l3_count{var="ok"}'], 4)
   luaunit.assertAlmostEquals(s['l3_sum{var="ok"}'], 70010.000001, 1e-9)
@@ -1214,12 +1226,11 @@ function TestPrometheus:testWatermarkDropNewAndRollback()
 end
 
 function TestPrometheus:testNearExpiryHistogramPreservesColdBuckets()
-  local d = setmetatable({}, SimpleDict)
-  ngx.shared.exp_edge_metrics = d
   local t = 1000
-  local orig_now, orig_time = ngx.now, os.time
+  local d = setmetatable({now_fn = function() return t end}, SimpleDict)
+  ngx.shared.exp_edge_metrics = d
+  local orig_now = ngx.now
   ngx.now = function() return t end
-  os.time = function() return t end
 
   local p = require("prometheus").init("exp_edge_metrics", {sync_interval = 1})
   local h = p:histogram("edge_h", "Edge", {"r"}, {0.1, 1, 5}, 3)
@@ -1240,7 +1251,6 @@ function TestPrometheus:testNearExpiryHistogramPreservesColdBuckets()
   luaunit.assertEquals(s['edge_h_count{r="api"}'], 2)
 
   ngx.now = orig_now
-  os.time = orig_time
   ngx.shared.exp_edge_metrics = self.dict
 end
 
@@ -1249,14 +1259,36 @@ function TestPrometheus.testImmediateCrossWorkerDelAndRecreate()
   local reader = require("prometheus").init("metrics")
   local wg = writer:gauge("xdel_g", "Cross del gauge", {"k"})
   local rg = reader:gauge("xdel_g", "Cross del gauge", {"k"})
+  local wc_a = writer:counter("xdel_ca", "Cross del counter A", {"k"})
+  local wc_b = writer:counter("xdel_cb", "Cross del counter B", {"k"})
+  local rc_b = reader:counter("xdel_cb", "Cross del counter B", {"k"})
+  local wh = writer:histogram("xdel_h", "Cross del hist", {"k"}, {1, 10})
+  local rh = reader:histogram("xdel_h", "Cross del hist", {"k"}, {1, 10})
 
   wg:set(10, {"a"})
+  wc_a:inc(5, {"y"})
+  wc_b:inc(7, {"x"})
+  wh:observe(3, {"z"})
+  writer._counter:sync()
   luaunit.assertEquals(parse_samples(reader)['xdel_g{k="a"}'], 10)
+  luaunit.assertEquals(parse_samples(reader)['xdel_cb{k="x"}'], 7)
+  luaunit.assertEquals(parse_samples(reader)['xdel_h_count{k="z"}'], 1)
 
-  -- Delete from reader while writer has entry cached, then immediately set on writer
+  -- Sibling del() across workers must not mask invalidation of wc_b
+  rc_b:del({"x"})
+  wc_a:del({"y"})
   rg:del({"a"})
+  rh:reset()
   wg:set(42, {"a"})
-  luaunit.assertEquals(parse_samples(reader)['xdel_g{k="a"}'], 42)
+  wc_b:inc(3, {"x"})
+  wh:observe(0.5, {"z"})
+  writer._counter:sync()
+
+  local s = parse_samples(reader)
+  luaunit.assertEquals(s['xdel_g{k="a"}'], 42)
+  luaunit.assertEquals(s['xdel_cb{k="x"}'], 3)
+  luaunit.assertEquals(s['xdel_h_bucket{k="z",le="1"}'], 1)
+  luaunit.assertEquals(s['xdel_h_count{k="z"}'], 1)
 end
 
 function TestPrometheus:testInvalidValuesAndBuckets()
@@ -1344,6 +1376,86 @@ function TestPrometheus.testPeerInstanceRendersUnregisteredMetrics()
   luaunit.assertEquals(s['peer_h_bucket{k="x",le="1"}'], 0)
   luaunit.assertEquals(s['peer_h_bucket{k="x",le="10"}'], 1)
   luaunit.assertEquals(s['peer_h_count{k="x"}'], 1)
+end
+
+function TestPrometheus.testV1ToV2HotReloadMigration()
+  local d = setmetatable({}, SimpleDict)
+  d:set("__ngx_prom__key_count", 2)
+  d:set("__ngx_prom__key_1", "legacy_v1_metric")
+  d:set("legacy_v1_metric", 99)
+  ngx.shared.mig_metrics = d
+
+  local p = require("prometheus").init("mig_metrics")
+  luaunit.assertEquals(d:get("__ngx_prom__schema_ver"), 2)
+  luaunit.assertNil(d:get("legacy_v1_metric"))
+  local c = p:counter("v2_after_mig", "After migration")
+  c:inc(5)
+  luaunit.assertEquals(parse_samples(p)["v2_after_mig"], 5)
+  ngx.shared.mig_metrics = nil
+end
+
+function TestPrometheus.testOverflowMonotonicUnderDirectInputAndWatermarkReset()
+  local d = setmetatable({cap_bytes = 1048576, free_bytes = 1048576}, SimpleDict)
+  ngx.shared.ov_mono_metrics = d
+  local p = require("prometheus").init("ov_mono_metrics", {
+    on_full = "overflow",
+    max_series_per_metric = 3,
+    watermark_free_ratio = 0.1,
+  })
+  local c = p:counter("ov_exp", "Expiring overflow counter", {"k"}, 1)
+  for i = 1, 4 do
+    c:inc(1, {"k" .. i})
+  end
+  -- Direct client label "__overflow__" must NOT reset monotonic overflow across TTL
+  c:inc(10, {"__overflow__"})
+  p._counter:sync()
+  sleep(2)
+  c:inc(5, {"__overflow__"})
+  luaunit.assertEquals(parse_samples(p)['ov_exp{k="__overflow__"}'], 17)
+
+  -- reset() while below soft watermark must still recreate __overflow__ sink
+  d.free_bytes = 100
+  c:reset()
+  c:inc(3, {"any"})
+  luaunit.assertEquals(parse_samples(p)['ov_exp{k="__overflow__"}'], 3)
+  ngx.shared.ov_mono_metrics = nil
+end
+
+function TestPrometheus:testExtremeBucketsReloadShapeAndDirectoryDedupe()
+  local h_sub = self.p:histogram("sub_micro_h", "Sub micro", nil, {1e-7, 5e-7})
+  local h_big = self.p:histogram("huge_bound_h", "Huge bound", nil, {1, 1e100})
+  h_sub:observe(2e-7)
+  h_big:observe(5)
+  self.p._counter:sync()
+  local raw = table.concat(self.p:metric_data())
+  luaunit.assertStrContains(raw, 'sub_micro_h_bucket{le="1e-07"} 0\n')
+  luaunit.assertStrContains(raw, 'sub_micro_h_bucket{le="5e-07"} 1\n')
+  luaunit.assertStrContains(raw, 'huge_bound_h_bucket{le="1"} 0\n')
+  luaunit.assertEquals(parse_samples(self.p)["nginx_metric_errors_total"], 0)
+
+  -- Reload with updated histogram bucket shape clears incompatible old slots
+  local p2 = require("prometheus").init("metrics")
+  local h_reloaded = p2:histogram("huge_bound_h", "Huge bound", nil, {2, 20})
+  h_reloaded:observe(10)
+  p2._counter:sync()
+  local s = parse_samples(p2)
+  luaunit.assertEquals(s['huge_bound_h_bucket{le="2"}'], 0)
+  luaunit.assertEquals(s['huge_bound_h_bucket{le="20"}'], 1)
+
+  -- Simulated eviction of cold D<mname>\0<lsuf> must not emit duplicate lines
+  local dc = self.p:counter("dedup_c", "Dedup", {"k"})
+  dc:inc(10, {"hot"})
+  self.p._counter:sync()
+  self.dict:delete("\255Ddedup_c\0{k=\"hot\"}")
+  dc.lookup = {}
+  dc.lookup_cold = {}
+  dc.lookup_size = 0
+  dc:inc(4, {"hot"})
+  self.p._counter:sync()
+  local out = table.concat(self.p:metric_data())
+  local _, count = out:gsub('dedup_c{k="hot"} ', "")
+  luaunit.assertEquals(count, 1)
+  luaunit.assertEquals(parse_samples(self.p)['dedup_c{k="hot"}'], 4)
 end
 
 TestKeyIndex = {}

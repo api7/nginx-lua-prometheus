@@ -104,10 +104,13 @@ local function start_remove_expired_keys_timer(self, interval)
   end
 end
 
-local function acquire_lock(self)
+local function acquire_lock(self, timeout_sec)
   local dict = self.dict
   local lock_key = self.lock_key
-  for i = 1, 2000 do
+  local wait_s = timeout_sec or 0.05
+  local deadline = ngx.now and (ngx.now() + wait_s) or nil
+  local max_iters = ngx.update_time and 200000 or 2000
+  for i = 1, max_iters do
     local ok, err = dict:add(lock_key, true, 5)
     if ok then
       return true
@@ -117,6 +120,13 @@ local function acquire_lock(self)
     end
     if i % 64 == 0 and ngx.get_phase and can_yield_phases[ngx.get_phase()] then
       ngx.sleep(0.001)
+    elseif deadline and i % 512 == 0 then
+      if ngx.update_time then
+        ngx.update_time()
+      end
+      if ngx.now() >= deadline then
+        break
+      end
     end
   end
   return false, "lock timeout"
@@ -124,6 +134,20 @@ end
 
 local function release_lock(self)
   self.dict:delete(self.lock_key)
+end
+
+local function bump_del_ver(self)
+  local init = math_max(self.known_del_ver or 0,
+    math_floor((ngx.now and ngx.now() or 1) * 1000))
+  local v, verr, forcible = self.dict:incr(self.del_ver_key, 1, init)
+  if v and v <= (self.known_del_ver or 0) then
+    v = self.known_del_ver + 1
+    self.dict:set(self.del_ver_key, v)
+  end
+  if v then
+    self.known_del_ver = v
+  end
+  return v, verr, forcible
 end
 
 -- Packs/unpacks "<kp>S<sid>" binary record:
@@ -159,10 +183,14 @@ SeriesStore.unpack_srecord = unpack_srecord
 
 -- Packs/unpacks shared metric family metadata ("<kp>M<metric_name>") so peer
 -- Prometheus instances sharing a dict can render metrics they did not register.
-function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes)
+function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_only)
   local dict = self.dict
   local mkey = self.kp .. "M" .. metric_name
-  if #mkey > MAX_SHDICT_KEY_LEN or dict:get(mkey) ~= nil then
+  if #mkey > MAX_SHDICT_KEY_LEN then
+    return
+  end
+  local existing = dict:get(mkey)
+  if warm_only and existing ~= nil then
     return
   end
   local has_help = help ~= nil and 1 or 0
@@ -175,6 +203,24 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes)
   for i = 1, bcnt do
     local s = le_suffixes[i]
     buf = buf .. encode_u16(#s) .. s
+  end
+  if existing == buf then
+    return
+  end
+  if existing ~= nil then
+    local old = self:get_metric_meta(metric_name)
+    local shape_changed = (not old) or (old.typ ~= typ) or (old.bucket_count ~= bcnt)
+    if not shape_changed and bcnt > 0 then
+      for i = 1, bcnt do
+        if not old.le_suffixes or old.le_suffixes[i] ~= le_suffixes[i] then
+          shape_changed = true
+          break
+        end
+      end
+    end
+    if shape_changed then
+      self:remove_metric(metric_name)
+    end
   end
   local set_fn = dict.safe_set or dict.set
   set_fn(dict, mkey, buf)
@@ -247,16 +293,22 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
   self.on_full_callback = on_full_callback
   self.known_next_sid = shared_dict:get(self.next_sid_key) or 0
   self.known_max_pos = shared_dict:get(self.max_pos_key) or 0
+  self.known_del_ver = shared_dict:get(self.del_ver_key) or 0
+  self.has_expiring_entries = (shared_dict:get(self.has_exp_key) == true)
   self.timer_started = false
 
-  local ratio = watermark_free_ratio
-  if ratio == nil then
-    ratio = 0.05
-  end
+  local is_default_ratio = (watermark_free_ratio == nil)
+  local ratio = is_default_ratio and 0.05 or watermark_free_ratio
   self.watermark_free_ratio = ratio
   if shared_dict.capacity and ratio > 0 then
     local cap = shared_dict:capacity()
-    self.watermark_bytes = math_min(math_max(cap * ratio, 65536), 8 * 1048576)
+    local raw_wm = cap * ratio
+    if is_default_ratio then
+      local min_wm = math_min(65536, cap * 0.1)
+      self.watermark_bytes = math_min(math_max(raw_wm, min_wm), 8 * 1048576)
+    else
+      self.watermark_bytes = math_min(raw_wm, cap)
+    end
   else
     self.watermark_bytes = 0
   end
@@ -265,7 +317,7 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
   -- Re-assert lock_key immediately after flush_all() because flush_all() marks
   -- every entry (including lock_key itself) as expired.
   if shared_dict:get(self.schema_key) ~= 2 then
-    local locked = acquire_lock(self)
+    local locked, lerr = acquire_lock(self, 2)
     if locked then
       if shared_dict:get(self.schema_key) ~= 2 then
         local is_v2 = shared_dict:get(self.next_sid_key) ~= nil
@@ -283,6 +335,8 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
         end
       end
       release_lock(self)
+    else
+      ngx.log(ngx.ERR, "failed to acquire lock for v2 schema init: ", tostring(lerr))
     end
   end
 
@@ -345,55 +399,136 @@ local function delete_series_locked(self, sid, sid_bytes, sval)
     end
   end
 
-  dict:incr(self.active_cnt_key, -1, 0)
-  dict:incr(self.prefix .. "mcnt:" .. metric_name, -1, 0)
+  local ac = dict:incr(self.active_cnt_key, -1, 0)
+  if ac and ac < 0 then
+    dict:set(self.active_cnt_key, 0)
+  end
+  local mcnt_key = self.prefix .. "mcnt:" .. metric_name
+  local mc = dict:incr(mcnt_key, -1, 0)
+  if mc and mc < 0 then
+    dict:set(mcnt_key, 0)
+  end
   return true
 end
 
+local function renew_or_revive_lease_locked(self, sid_bytes, exptime, max_slot)
+  local dict = self.dict
+  local kp = self.kp
+  if dict:get(kp .. "S" .. sid_bytes) == nil then
+    return false, "reclaimed", false
+  end
+
+  local lkey = kp .. "L" .. sid_bytes
+  if dict:get(lkey) ~= nil then
+    local ok, err = dict:expire(lkey, exptime)
+    if ok then
+      return true, nil, false
+    end
+    if err ~= "not found" then
+      ngx.log(ngx.ERR, "error renewing lease in shdict: ", err)
+      return false, err, false
+    end
+  end
+
+  local vprefix = kp .. "V" .. sid_bytes
+  for s = 0, (max_slot or 0) do
+    dict:delete(vprefix .. SLOT_BYTES[s])
+  end
+
+  local set_fn = dict.safe_set or dict.set
+  local ok, err, forcible = set_fn(dict, lkey, 1, exptime)
+  if forcible or not ok then
+    local msg = err or "lru eviction"
+    ngx.log(ngx.ERR, "error setting lease in shdict: ", msg)
+    return false, msg, false
+  end
+  return true, nil, true
+end
+
+function SeriesStore:renew_or_revive_lease(sid_bytes, exptime, max_slot)
+  local dict = self.dict
+  local kp = self.kp
+  local lkey = kp .. "L" .. sid_bytes
+  if dict:get(lkey) ~= nil then
+    local ok, err = dict:expire(lkey, exptime)
+    if ok then
+      if dict:get(kp .. "S" .. sid_bytes) == nil then
+        dict:delete(lkey)
+        return false, "reclaimed", false
+      end
+      return true, nil, false
+    end
+    if err ~= "not found" then
+      ngx.log(ngx.ERR, "error renewing lease in shdict: ", err)
+      return false, err, false
+    end
+  end
+
+  local locked, lock_err = acquire_lock(self)
+  if not locked then
+    return false, "Failed to acquire series index lock: " .. tostring(lock_err), false
+  end
+  local ok, err, revived = renew_or_revive_lease_locked(self, sid_bytes, exptime, max_slot)
+  release_lock(self)
+  return ok, err, revived
+end
+
 -- Fast lock-free lookup for an already-registered series in shared_dict.
--- Returns: sid, sid_bytes, err_msg
+-- Returns: sid, sid_bytes, err_msg, revived
 function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime)
   local dict = self.dict
   local kp = self.kp
   local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
   if #metric_name > MAX_SHDICT_KEY_LEN or #dkey > MAX_SHDICT_KEY_LEN then
-    return nil, nil, "Series key exceeds maximum 65535-byte shared_dict key length"
+    return nil, nil, "Series key exceeds maximum 65535-byte shared_dict key length", false
   end
   local sid = dict:get(dkey)
   if not sid then
-    return nil, nil, nil
+    return nil, nil, nil, false
   end
   local sid_bytes = encode_u48(sid)
+  local revived = false
   if exptime and exptime > 0 then
-    local ok, lerr = counter_lib.renew_or_revive_lease(dict, sid_bytes, exptime, max_slot, kp)
+    self.has_expiring_entries = true
+    local ok, lerr, rev = self:renew_or_revive_lease(sid_bytes, exptime, max_slot)
     if not ok then
-      return nil, nil, lerr
+      if lerr == "reclaimed" then
+        return nil, nil, nil, false
+      end
+      return nil, nil, lerr, false
     end
+    revived = rev
+  elseif dict:get(kp .. "S" .. sid_bytes) == nil then
+    return nil, nil, nil, false
   end
-  return sid, sid_bytes, nil
+  return sid, sid_bytes, nil, revived
 end
 
 local function register_series_internal(self, metric_name, label_suffix, max_slot,
                                         exptime, err_msg_lru_eviction, max_series,
-                                        prealloc_slot0)
+                                        prealloc_slot0, bypass_watermark)
   local dict = self.dict
   local kp = self.kp
   local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
   if #metric_name > MAX_SHDICT_KEY_LEN or #dkey > MAX_SHDICT_KEY_LEN then
-    return nil, nil, "Series key exceeds maximum 65535-byte shared_dict key length"
+    return nil, nil, "Series key exceeds maximum 65535-byte shared_dict key length", false
   end
 
   local sid = dict:get(dkey)
   if sid then
     local sid_bytes = encode_u48(sid)
     if exptime and exptime > 0 then
-      local ok, lerr = counter_lib.renew_or_revive_lease(
-        dict, sid_bytes, exptime, max_slot, kp)
-      if not ok then
-        return nil, nil, lerr or err_msg_lru_eviction
+      self.has_expiring_entries = true
+      local ok, lerr, rev = self:renew_or_revive_lease(sid_bytes, exptime, max_slot)
+      if ok then
+        return sid, sid_bytes, nil, rev
       end
+      if lerr ~= "reclaimed" then
+        return nil, nil, lerr or err_msg_lru_eviction, false
+      end
+    elseif dict:get(kp .. "S" .. sid_bytes) ~= nil then
+      return sid, sid_bytes, nil, false
     end
-    return sid, sid_bytes, nil
   end
 
   local function notify_full()
@@ -411,7 +546,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     end
   end
 
-  if self.watermark_bytes > 0 and dict.free_space
+  if not bypass_watermark and self.watermark_bytes > 0 and dict.free_space
       and dict:free_space() < self.watermark_bytes
       and not (self.auto_flush_expired and dict:get(self.has_exp_key)) then
     return nil, nil, notify_full()
@@ -424,16 +559,25 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
 
   sid = dict:get(dkey)
   if sid then
-    release_lock(self)
     local sid_bytes = encode_u48(sid)
     if exptime and exptime > 0 then
-      local ok, lerr = counter_lib.renew_or_revive_lease(
-        dict, sid_bytes, exptime, max_slot, kp)
-      if not ok then
-        return nil, nil, lerr or err_msg_lru_eviction
+      self.has_expiring_entries = true
+      local ok, lerr, rev = renew_or_revive_lease_locked(self, sid_bytes, exptime, max_slot)
+      if ok then
+        release_lock(self)
+        return sid, sid_bytes, nil, rev
       end
+      if lerr ~= "reclaimed" then
+        release_lock(self)
+        return nil, nil, lerr or err_msg_lru_eviction, false
+      end
+      dict:delete(dkey)
+    elseif dict:get(kp .. "S" .. sid_bytes) ~= nil then
+      release_lock(self)
+      return sid, sid_bytes, nil, false
+    else
+      dict:delete(dkey)
     end
-    return sid, sid_bytes, nil
   end
 
   if max_series and max_series > 0 then
@@ -444,7 +588,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     end
   end
 
-  if self.watermark_bytes > 0 and dict.free_space then
+  if not bypass_watermark and self.watermark_bytes > 0 and dict.free_space then
     if dict:free_space() < self.watermark_bytes then
       if self.auto_flush_expired and dict.flush_expired then
         dict:flush_expired(256)
@@ -492,7 +636,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     dict:delete(fkey)
     dict:set(self.free_top_key, free_top - 1)
     free_top = free_top - 1
-    if candidate then
+    if candidate and dict:get(kp .. "P" .. encode_u48(candidate)) == nil then
       pos = candidate
       break
     end
@@ -577,6 +721,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
       end
       return nil, nil, "Unexpected error setting lease: " .. tostring(err_l)
     end
+    self.has_expiring_entries = true
     safe_set(dict, self.has_exp_key, true)
   end
 
@@ -648,10 +793,10 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     if self.on_full_callback then
       pcall(self.on_full_callback, full_err)
     end
-    return new_sid, sid_bytes, full_err
+    return new_sid, sid_bytes, full_err, false
   end
 
-  return new_sid, sid_bytes, nil
+  return new_sid, sid_bytes, nil, false
 end
 
 local function split_full_key(full_key)
@@ -666,7 +811,7 @@ end
 -- v1 KeyIndex:add(key_or_keys, err_msg_lru_eviction, exptime) callers/hooks.
 function SeriesStore:add(key_or_spec, err_msg_lru_eviction, exptime)
   if type(key_or_spec) == "table" and key_or_spec.metric_name ~= nil then
-    local sid, sid_bytes, err = register_series_internal(
+    local sid, sid_bytes, err, revived = register_series_internal(
       self,
       key_or_spec.metric_name,
       key_or_spec.label_suffix or "",
@@ -674,10 +819,12 @@ function SeriesStore:add(key_or_spec, err_msg_lru_eviction, exptime)
       exptime,
       err_msg_lru_eviction,
       key_or_spec.max_series,
-      key_or_spec.prealloc_slot0 ~= false
+      key_or_spec.prealloc_slot0 ~= false,
+      key_or_spec.bypass_watermark == true
     )
     key_or_spec.sid = sid
     key_or_spec.sid_bytes = sid_bytes
+    key_or_spec.revived = revived
     return err
   end
 
@@ -695,13 +842,15 @@ function SeriesStore:add(key_or_spec, err_msg_lru_eviction, exptime)
 end
 
 function SeriesStore:get_or_create(metric_name, label_suffix, max_slot, exptime,
-                                   err_msg_lru_eviction, max_series, prealloc_slot0)
-  local sid, sid_bytes, lerr = self:lookup_sid(metric_name, label_suffix, max_slot, exptime)
+                                   err_msg_lru_eviction, max_series, prealloc_slot0,
+                                   bypass_watermark)
+  local sid, sid_bytes, lerr, revived =
+    self:lookup_sid(metric_name, label_suffix, max_slot, exptime)
   if lerr then
-    return nil, nil, lerr
+    return nil, nil, lerr, false
   end
   if sid then
-    return sid, sid_bytes, nil
+    return sid, sid_bytes, nil, revived
   end
   local spec = {
     metric_name = metric_name,
@@ -709,9 +858,10 @@ function SeriesStore:get_or_create(metric_name, label_suffix, max_slot, exptime,
     max_slot = max_slot,
     max_series = max_series,
     prealloc_slot0 = prealloc_slot0,
+    bypass_watermark = bypass_watermark,
   }
   local err = self:add(spec, err_msg_lru_eviction, exptime)
-  return spec.sid, spec.sid_bytes, err
+  return spec.sid, spec.sid_bytes, err, spec.revived
 end
 
 function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_eviction,
@@ -746,7 +896,7 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
     end
   end
 
-  local _, verr, forcible = dict:incr(self.del_ver_key, 1, 0)
+  local _, verr, forcible = bump_del_ver(self)
   release_lock(self)
   if verr or forcible then
     return verr or err_msg_lru_eviction
@@ -767,8 +917,12 @@ function SeriesStore:remove_metric(metric_name)
     return nil
   end
 
+  local can_yield = ngx.get_phase and can_yield_phases[ngx.get_phase()]
   local to_delete = {}
   for pos = 1, max_pos do
+    if can_yield and pos % 200 == 0 then
+      ngx.sleep(0)
+    end
     local sid = dict:get(kp .. "P" .. encode_u48(pos))
     if sid then
       local sid_bytes = encode_u48(sid)
@@ -782,23 +936,32 @@ function SeriesStore:remove_metric(metric_name)
     end
   end
 
-  if #to_delete == 0 then
+  local total = #to_delete
+  if total == 0 then
     return nil
   end
 
-  local locked, lock_err = acquire_lock(self)
-  if not locked then
-    return lock_err or "lock timeout"
-  end
-  for _, sid in ipairs(to_delete) do
-    local sid_bytes = encode_u48(sid)
-    local sval = dict:get(kp .. "S" .. sid_bytes)
-    if sval then
-      delete_series_locked(self, sid, sid_bytes, sval)
+  local batch_size = 32
+  for start_i = 1, total, batch_size do
+    local locked, lock_err = acquire_lock(self)
+    if not locked then
+      return lock_err or "lock timeout"
+    end
+    local end_i = math_min(start_i + batch_size - 1, total)
+    for idx = start_i, end_i do
+      local sid = to_delete[idx]
+      local sid_bytes = encode_u48(sid)
+      local sval = dict:get(kp .. "S" .. sid_bytes)
+      if sval then
+        delete_series_locked(self, sid, sid_bytes, sval)
+      end
+    end
+    bump_del_ver(self)
+    release_lock(self)
+    if can_yield and end_i < total then
+      ngx.sleep(0)
     end
   end
-  dict:incr(self.del_ver_key, 1, 0)
-  release_lock(self)
   return nil
 end
 
@@ -808,6 +971,7 @@ function SeriesStore:list()
   local max_pos = self:get_max_pos()
   local out = {}
   local seen = {}
+  local seen_keys = {}
   local n = 0
   for pos = 1, max_pos do
     local sid = dict:get(kp .. "P" .. encode_u48(pos))
@@ -818,8 +982,12 @@ function SeriesStore:list()
       if sval then
         local _, _, has_exp, mname, lsuf = unpack_srecord(sval)
         if not has_exp or dict:get(kp .. "L" .. sid_bytes) ~= nil then
-          n = n + 1
-          out[n] = mname .. lsuf
+          local full_key = mname .. lsuf
+          if not seen_keys[full_key] then
+            seen_keys[full_key] = true
+            n = n + 1
+            out[n] = full_key
+          end
         end
       end
     end
@@ -856,7 +1024,7 @@ local function scan_and_reclaim_expired(self)
             local sval2 = dict:get(kp .. "S" .. sid_bytes)
             if sval2 and dict:get(kp .. "L" .. sid_bytes) == nil then
               if delete_series_locked(self, sid, sid_bytes, sval2) then
-                dict:incr(self.del_ver_key, 1, 0)
+                bump_del_ver(self)
               end
             end
             release_lock(self)
@@ -873,8 +1041,14 @@ function SeriesStore:remove_expired_keys()
   end
 
   local dict = self.dict
-  if not dict:get(self.has_exp_key) then
-    return
+  if not self.has_expiring_entries then
+    if not dict:get(self.has_exp_key) then
+      return
+    end
+    self.has_expiring_entries = true
+  elseif not dict:get(self.has_exp_key) then
+    local set_fn = dict.safe_set or dict.set
+    set_fn(dict, self.has_exp_key, true)
   end
 
   self.removing = true

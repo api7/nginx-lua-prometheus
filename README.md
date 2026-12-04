@@ -114,8 +114,10 @@ section of nginx configuration.
   * `watermark_free_ratio` (number): fraction of `lua_shared_dict` capacity
     reserved as a safety watermark before rejecting brand-new series
     registrations (`0` disables the watermark check). Defaults to `0.05` (5%,
-    clamped between 64 KiB and 8 MiB) so unbounded cardinality spikes cannot
-    LRU-evict existing active series or cold histogram tail buckets.
+    with a default floor of `min(64 KiB, 10% of capacity)` and ceiling of
+    8 MiB; explicit positive ratios use `capacity * ratio` directly) so
+    unbounded cardinality spikes cannot LRU-evict existing active series or
+    cold histogram tail buckets.
   * `on_full` (string): policy when a new series cannot be registered due to
     dictionary watermark or `max_series_per_metric`. `"drop_new"` (default)
     drops only the new series and increments the error metric; `"overflow"`
@@ -125,34 +127,21 @@ section of nginx configuration.
     message when a shared-dictionary capacity limit is reached.
   * `remove_expired_keys_interval` (number): cleanup interval in seconds.
     Defaults to 3600, which is also the maximum: larger values are capped to
-    it. Cleanup checks slots whose recorded deadlines have passed and yields
-    between groups of TTL checks. Choose an interval based on dictionary
-    capacity and label churn: longer intervals retain more expired entries
-    until reclamation. A value of 0 or less turns the cleanup off: no worker
-    drops its references to expired slots and nothing is reclaimed.
-    Worker cleanup timers are staggered across workers. The interval is also
-    the minimum time between two reclamations of expired entries for the
-    whole dictionary; each one is run by the first worker to finish its
-    cleanup after the previous one is an interval old, so the time between
-    them can exceed the interval. The reclamation holds the
-    dictionary lock while it scans all entries, so its latency grows with the
-    number of entries in the dictionary. A worker that has not seen a metric
-    with an `exptime` does not reclaim, so without expiring metrics the
-    dictionary is never scanned. The minimum time between reclamations is
-    kept in the shared dictionary, so it applies to every instance using the
-    dictionary: instances that share one should use the same cleanup
-    settings, as with different intervals the longest one can keep the
-    others from reclaiming at their own. It also survives a reload: after
-    the interval is shortened, the next reclamation waits for what is left
-    of the previous interval. A delayed reclamation keeps expired entries in
-    the dictionary longer, which can lead to evictions when it is full.
-  * `auto_flush_expired` (boolean): whether the cleanup reclaims expired
-    entries with `flush_expired()` on the shared dictionary. Defaults to
-    `true`. When `false`, expired entries stay in the dictionary until the
-    caller calls `ngx.shared[dict_name]:flush_expired()`, and workers drop
-    their references to expired slots only once the caller has reclaimed
-    them; with metrics that have an `exptime`, the dictionary otherwise fills
-    up.
+    it. Cleanup scans dense scan positions (`P<pos>`), yields between batches
+    of checks, and reclaims series metadata (`D`, `S`, `P`) and value slots
+    (`V<sid><slot>`) whose per-series lease (`L<sid>`) has expired, pushing
+    freed scan positions onto the shared free-stack (`F<top>`). A value of 0
+    or less turns the cleanup timer off. Worker cleanup timers are staggered
+    across workers. Without any metric using `exptime`, cleanup returns
+    immediately without scanning. When `auto_flush_expired` is enabled, a
+    shared marker throttles `flush_expired()` calls to at most once per
+    interval across all workers sharing the dictionary (surviving reloads).
+  * `auto_flush_expired` (boolean): whether the cleanup also invokes
+    `flush_expired()` on the shared dictionary to free expired lease entries
+    from the slab allocator. Defaults to `true`. When `false`, expired series
+    metadata and value slots are still reclaimed by `remove_expired_keys()`,
+    while expired `shdict` TTL entries remain until the caller calls
+    `ngx.shared[dict_name]:flush_expired()`.
 
 Returns a `prometheus` object that should be used to register metrics.
 
