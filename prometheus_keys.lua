@@ -174,8 +174,11 @@ local function acquire_lock(self, timeout_sec)
     local is_init = (phase == "init_worker" or phase == "init")
     if is_init and ngx.update_time and ngx.now then
       ngx.update_time()
-      local deadline = ngx.now() + (timeout_sec or 0.05)
-      for i = 1, 200000 do
+      local start_now = ngx.now()
+      local deadline = start_now + (timeout_sec or 0.05)
+      local i = 0
+      while true do
+        i = i + 1
         local tok, err, f = try_lock()
         if tok then
           return tok, nil, f
@@ -185,7 +188,8 @@ local function acquire_lock(self, timeout_sec)
         end
         if i % 64 == 0 then
           ngx.update_time()
-          if ngx.now() >= deadline then
+          local now = ngx.now()
+          if now >= deadline or (i >= 200000 and now <= start_now) then
             break
           end
         end
@@ -340,24 +344,29 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   if fallback_cutoff == nil then
     fallback_cutoff = math_max(dict:get(self.next_sid_key) or 0, self.known_next_sid)
   end
-  local set_fn = dict.safe_set or dict.set
-  local locked, lerr, f_lock = acquire_lock(self, 2)
-  if not locked then
-    return false, fallback_cutoff,
-      "Failed to acquire series index lock: " .. tostring(lerr)
-  end
-  local function report_meta_eviction(f)
-    if not warm_only and f then
+  local function report_meta_capacity(f, err_str, count_err)
+    if not warm_only and (f or err_str == "no memory") then
       report_eviction(self, self.full_err_msg)
-      if self.error_metric_name then
+      if count_err and self.error_metric_name then
         dict:incr(self.error_metric_name, 1, 0)
       end
     end
   end
+  local set_fn = dict.safe_set or dict.set
+  local locked, lerr, f_lock = acquire_lock(self, 2)
+  if not locked then
+    if not warm_only and lerr == "no memory" then
+      log_ctl_write("metric metadata lock", false, lerr, false)
+      report_meta_capacity(false, lerr, false)
+      return false, fallback_cutoff, "no memory"
+    end
+    return false, fallback_cutoff,
+      "Failed to acquire series index lock: " .. tostring(lerr)
+  end
   existing = dict:get(mkey)
   if existing == buf then
     release_lock(self, locked)
-    report_meta_eviction(f_lock)
+    report_meta_capacity(f_lock, nil, f_lock)
     return true
   end
   local wipe_old = false
@@ -386,7 +395,8 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     if not warm_only then
       log_ctl_write("metric metadata", wrote_meta, meta_err, meta_f)
     end
-    report_meta_eviction(f_lock or meta_f)
+    local forced = f_lock or meta_f
+    report_meta_capacity(forced, meta_err, wrote_meta == true and forced)
     return wrote_meta == true, cutoff_sid, meta_err
   end
 
@@ -394,12 +404,12 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   if phase ~= nil and not can_yield_phases[phase]
       and phase ~= "init_worker" and phase ~= "init" then
     release_lock(self, locked)
-    report_meta_eviction(f_lock)
+    report_meta_capacity(f_lock, nil, f_lock)
     return false, cutoff_sid, "Failed to acquire series index lock: lock timeout"
   end
 
   release_lock(self, locked)
-  report_meta_eviction(f_lock)
+  report_meta_capacity(f_lock, nil, f_lock)
   local rerr = self:remove_metric(metric_name, cutoff_sid, 2)
   if rerr then
     ngx.log(ngx.ERR, "failed to clean old series on metric shape change for " ..
@@ -410,13 +420,18 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   if not locked2 then
     ngx.log(ngx.ERR, "failed to acquire lock to update metric metadata for " ..
       metric_name .. ": " .. tostring(lerr2))
+    if lerr2 == "no memory" then
+      report_meta_capacity(false, lerr2, false)
+      return false, cutoff_sid, "no memory"
+    end
     return false, cutoff_sid,
       "Failed to acquire series index lock: " .. tostring(lerr2)
   end
   local wrote_meta, meta_err, meta_f = set_fn(dict, mkey, buf)
   release_lock(self, locked2)
   log_ctl_write("metric metadata", wrote_meta, meta_err, meta_f)
-  report_meta_eviction(f_lock2 or meta_f)
+  local forced2 = f_lock2 or meta_f
+  report_meta_capacity(forced2, meta_err, wrote_meta == true and forced2)
   return wrote_meta == true, cutoff_sid, meta_err
 end
 
@@ -885,8 +900,9 @@ function SeriesStore:ensure_no_expiry(sid, sid_bytes, max_slot)
   end
   local locked, lock_err, f_lock = acquire_lock(self)
   if not locked then
-    return false, "Failed to acquire series index lock: " .. tostring(lock_err),
-      false, nil, nil
+    local out_err = (lock_err == "no memory") and "no memory"
+      or ("Failed to acquire series index lock: " .. tostring(lock_err))
+    return false, out_err, false, nil, nil
   end
   local ok, err, rev, nsid, nsb = ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
   release_lock(self, locked)
@@ -1130,8 +1146,9 @@ function SeriesStore:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot,
 
   local locked, lock_err, f_lock = acquire_lock(self)
   if not locked then
-    return false, "Failed to acquire series index lock: " .. tostring(lock_err),
-      false, nil, nil
+    local out_err = (lock_err == "no memory") and "no memory"
+      or ("Failed to acquire series index lock: " .. tostring(lock_err))
+    return false, out_err, false, nil, nil
   end
   local ok, err, revived, nsid, nsb =
     renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_slot, prealloc_slot0)
@@ -1260,6 +1277,9 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
 
   local locked, lock_err, f_lock = acquire_lock(self)
   if not locked then
+    if lock_err == "no memory" then
+      return nil, nil, notify_full()
+    end
     return nil, nil, "Failed to acquire series index lock: " .. tostring(lock_err)
   end
 
@@ -1720,6 +1740,9 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
 
   local locked, lock_err, f_lock = acquire_lock(self)
   if not locked then
+    if lock_err == "no memory" then
+      report_eviction(self, err_msg_lru_eviction or self.full_err_msg)
+    end
     return lock_err or err_msg_lru_eviction or "lock timeout"
   end
 
@@ -1746,6 +1769,9 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
   local _, verr, forcible = bump_del_ver(self)
   release_lock(self, locked)
   if verr then
+    if verr == "no memory" then
+      report_eviction(self, err_msg_lru_eviction or self.full_err_msg)
+    end
     return verr
   end
   if f_lock or forcible or any_forcible then
@@ -1802,6 +1828,9 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
   for start_i = 1, total, batch_size do
     local locked, lock_err, f_lock = acquire_lock(self, lock_timeout_sec)
     if not locked then
+      if lock_err == "no memory" then
+        report_eviction(self, err_msg_lru_eviction or self.full_err_msg)
+      end
       return lock_err or "lock timeout"
     end
     any_forcible = any_forcible or f_lock
@@ -1829,10 +1858,19 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
     end
   end
   if last_verr then
+    if last_verr == "no memory" then
+      report_eviction(self, err_msg_lru_eviction or self.full_err_msg)
+    end
     return last_verr
   end
-  if any_forcible and err_msg_lru_eviction then
-    return report_eviction(self, err_msg_lru_eviction)
+  if any_forcible then
+    local ev_err = report_eviction(self, err_msg_lru_eviction or self.full_err_msg)
+    if err_msg_lru_eviction then
+      return ev_err
+    end
+    if self.error_metric_name then
+      dict:incr(self.error_metric_name, 1, 0)
+    end
   end
   return nil
 end

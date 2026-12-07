@@ -81,8 +81,9 @@ func hasMetricFamily(mfs map[string]*dto.MetricFamily, want *dto.MetricFamily) e
 	return fmt.Errorf("Metric family %v not found in %v", want, mfs)
 }
 
-// checkBucketBoundaries verifies bucket boundary values.
-func checkBucketBoundaries(mfs map[string]*dto.MetricFamily, metric string) error {
+// checkBucketBoundaries verifies bucket boundary values, cumulative monotonicity,
+// and exact sample counts per host.
+func checkBucketBoundaries(mfs map[string]*dto.MetricFamily, metric string, wantCounts map[string]uint64) error {
 	matched := false
 	for _, mf := range mfs {
 		if *mf.Name != metric {
@@ -93,10 +94,24 @@ func checkBucketBoundaries(mfs map[string]*dto.MetricFamily, metric string) erro
 			if len(m.Histogram.Bucket) != len(buckets) {
 				return fmt.Errorf("expected %d buckets but got %d: %v", len(buckets), len(m.Histogram.Bucket), m.Histogram.Bucket)
 			}
+			var prev uint64
 			for idx, b := range m.Histogram.Bucket {
 				tolerance := 0.00001
 				if diff := math.Abs(*b.UpperBound - buckets[idx]); diff > tolerance {
 					return fmt.Errorf("unexpected value for bucket #%d; want %f got %f", idx, buckets[idx], *b.UpperBound)
+				}
+				if b.GetCumulativeCount() < prev {
+					return fmt.Errorf("non-monotonic bucket #%d: %d < %d", idx, b.GetCumulativeCount(), prev)
+				}
+				prev = b.GetCumulativeCount()
+			}
+			if prev != m.Histogram.GetSampleCount() {
+				return fmt.Errorf("+Inf bucket count %d != SampleCount %d", prev, m.Histogram.GetSampleCount())
+			}
+			if len(m.Label) == 1 && m.Label[0].GetName() == "host" {
+				if want, ok := wantCounts[m.Label[0].GetValue()]; ok && m.Histogram.GetSampleCount() != want {
+					return fmt.Errorf("host=%s histogram SampleCount = %d; want %d",
+						m.Label[0].GetValue(), m.Histogram.GetSampleCount(), want)
 				}
 			}
 		}
@@ -272,7 +287,11 @@ func main() {
 		}
 	}
 
-	if err := checkBucketBoundaries(mfs, "request_duration_seconds"); err != nil {
+	wantHistCounts := map[string]uint64{
+		"fast": uint64(fast + errors),
+		"slow": uint64(slow),
+	}
+	if err := checkBucketBoundaries(mfs, "request_duration_seconds", wantHistCounts); err != nil {
 		log.Fatal(err)
 	}
 

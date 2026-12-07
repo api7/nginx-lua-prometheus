@@ -418,13 +418,14 @@ local function cache_put_hot(self, ckey, entry)
   self.lookup_size = self.lookup_size + 1
 end
 
-local function can_defer_on_lock_timeout(err)
-  if err ~= ERR_LOCK_TIMEOUT then
-    return false
-  end
+local function is_non_yield_request_phase()
   local phase = ngx.get_phase and ngx.get_phase() or nil
   return phase ~= nil and not can_yield_phases[phase]
     and phase ~= "init_worker" and phase ~= "init"
+end
+
+local function can_defer_on_lock_timeout(err)
+  return err == ERR_LOCK_TIMEOUT and is_non_yield_request_phase()
 end
 
 local function get_live_overflow_entry(parent, metric)
@@ -710,34 +711,89 @@ local function defer_series_slots(self, ckey, label_suffix, slot0_delta,
   return true
 end
 
-local function flush_deferred_series(parent)
-  if parent._deferred_count == 0 or not parent._deferred then
+local function sync_unsynced_meta(self)
+  if not self._has_unsynced_meta or is_non_yield_request_phase() then
     return
   end
-  local map = parent._deferred
-  parent._deferred = nil
-  parent._deferred_count = 0
-  local c = parent._counter
-  if not c then
-    return
-  end
-  local now = ngx.now()
-  for _, item in pairs(map) do
-    if item.expire_at <= 0 or now < item.expire_at then
-      local m = item.metric
-      local entry, err = resolve_series_by_key(m, item.ckey, item.label_suffix, nil)
-      if err then
-        m._log_error(err)
-      end
-      if entry then
-        if not entry.is_overflow and m.exptime and m.exptime > 0 then
-          c:touch_lease(entry.sid, m.exptime, entry.sid_bytes)
+  local store = self.key_index
+  local still_unsynced = false
+  for _, mname in ipairs(self.metric_order) do
+    local m = self.registry[mname]
+    if m and not m.is_error_metric and m._meta_synced == false then
+      local synced, _, meta_err = store:put_metric_meta(
+        m.name, m.typ, m.help, m.le_suffixes, false, m._meta_cutoff_sid)
+      if synced then
+        m._meta_synced = true
+        m._meta_cutoff_sid = nil
+        ensure_overflow_entry(self, m)
+      else
+        if meta_err == "no memory" then
+          self.dict:incr(self.error_metric_name, 1, 0)
         end
-        for slot, step in pairs(item.slots) do
-          c:incr_slot(entry.sid, slot, step, entry.sid_bytes)
+        still_unsynced = true
+      end
+    end
+  end
+  self._has_unsynced_meta = still_unsynced
+end
+
+local function flush_deferred_inner(parent)
+  sync_unsynced_meta(parent)
+  while parent._deferred_count > 0 and parent._deferred do
+    local map = parent._deferred
+    parent._deferred = nil
+    parent._deferred_count = 0
+    local c = parent._counter
+    if not c then
+      return
+    end
+    local now = ngx.now()
+    for _, item in pairs(map) do
+      if item.expire_at <= 0 or now < item.expire_at then
+        local m = item.metric
+        local entry, err = resolve_series_by_key(m, item.ckey, item.label_suffix, nil)
+        if err then
+          m._log_error(err)
+        end
+        if entry then
+          if not entry.is_overflow and m.exptime and m.exptime > 0 then
+            c:touch_lease(entry.sid, m.exptime, entry.sid_bytes)
+          end
+          for slot, step in pairs(item.slots) do
+            c:incr_slot(entry.sid, slot, step, entry.sid_bytes)
+          end
         end
       end
     end
+  end
+end
+
+local function flush_deferred_series(parent)
+  if (not parent._has_unsynced_meta
+      and (parent._deferred_count == 0 or not parent._deferred))
+      or is_non_yield_request_phase() then
+    return
+  end
+  local phase = ngx.get_phase and ngx.get_phase() or nil
+  if parent._flushing_deferred then
+    if not (phase and can_yield_phases[phase]) then
+      return
+    end
+    for _ = 1, 5000 do
+      if not parent._flushing_deferred then
+        break
+      end
+      ngx_sleep(0.001)
+    end
+    if parent._flushing_deferred then
+      return
+    end
+  end
+  parent._flushing_deferred = true
+  local ok, err = pcall(flush_deferred_inner, parent)
+  parent._flushing_deferred = false
+  if not ok then
+    parent:log_error("failed to flush deferred series: ", tostring(err))
   end
 end
 
@@ -936,13 +992,7 @@ local function observe_histogram(self, value, label_values)
   c:incr_slot(sid, lo, 1, sid_bytes)
 end
 
-local function del_metric_series(self, label_values)
-  local _, err = build_worker_cache_key(self, label_values)
-  if err then
-    self._log_error(err)
-    return
-  end
-
+local function sync_before_delete(self)
   if self.typ ~= TYPE_GAUGE then
     if self.parent._counter then
       self.parent._counter:sync()
@@ -951,6 +1001,23 @@ local function del_metric_series(self, label_values)
     ngx_sleep(self.parent.sync_interval)
     if self.parent._counter then
       self.parent._counter:sync()
+    end
+  end
+end
+
+local function del_metric_series(self, label_values)
+  local ckey, err = build_worker_cache_key(self, label_values)
+  if err then
+    self._log_error(err)
+    return
+  end
+
+  sync_before_delete(self)
+  if self.parent._deferred then
+    local dkey = self.name .. "\0" .. ckey
+    if self.parent._deferred[dkey] then
+      self.parent._deferred[dkey] = nil
+      self.parent._deferred_count = self.parent._deferred_count - 1
     end
   end
 
@@ -973,14 +1040,13 @@ local function del_metric_series(self, label_values)
 end
 
 local function reset_metric(self)
-  if self.typ ~= TYPE_GAUGE then
-    if self.parent._counter then
-      self.parent._counter:sync()
-    end
-    ngx.log(ngx.INFO, "waiting ", self.parent.sync_interval, "s for counter to sync")
-    ngx_sleep(self.parent.sync_interval)
-    if self.parent._counter then
-      self.parent._counter:sync()
+  sync_before_delete(self)
+  if self.parent._deferred then
+    for dk, item in pairs(self.parent._deferred) do
+      if item.metric == self then
+        self.parent._deferred[dk] = nil
+        self.parent._deferred_count = self.parent._deferred_count - 1
+      end
     end
   end
 
@@ -1130,9 +1196,13 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
   end
 
   if name ~= self.error_metric_name then
-    local synced, cutoff_sid = self.key_index:put_metric_meta(name, typ, help, le_suffixes)
+    local synced, cutoff_sid, meta_err =
+      self.key_index:put_metric_meta(name, typ, help, le_suffixes)
     metric._meta_synced = (synced == true)
     if not synced then
+      if meta_err == "no memory" then
+        self.dict:incr(self.error_metric_name, 1, 0)
+      end
       metric._meta_cutoff_sid = cutoff_sid
       self._has_unsynced_meta = true
     end
@@ -1548,23 +1618,7 @@ function Prometheus:metric_data(options)
   local encode_u48 = resty_counter_lib.encode_u48
   local unpack_srecord = series_store_lib.unpack_srecord
 
-  if self._has_unsynced_meta then
-    local still_unsynced = false
-    for _, mname in ipairs(self.metric_order) do
-      local m = self.registry[mname]
-      if m and not m.is_error_metric and m._meta_synced == false then
-        if store:put_metric_meta(
-            m.name, m.typ, m.help, m.le_suffixes, false, m._meta_cutoff_sid) then
-          m._meta_synced = true
-          m._meta_cutoff_sid = nil
-          ensure_overflow_entry(self, m)
-        else
-          still_unsynced = true
-        end
-      end
-    end
-    self._has_unsynced_meta = still_unsynced
-  end
+  sync_unsynced_meta(self)
 
   local max_pos = store:get_max_pos()
   local grouped = {}

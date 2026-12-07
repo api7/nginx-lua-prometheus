@@ -2847,6 +2847,61 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   luaunit.assertTrue(def_full_cbs >= 2)
   ngx.logs = nil
 
+  -- Non-yieldable sync() leaves _deferred intact for yieldable timer sync(),
+  -- and timer sync() heals _has_unsynced_meta for reload-shape-changed gauges
+  local d_ny = setmetatable({now_fn = function() return t_def end}, SimpleDict)
+  ngx.shared.ny_sync_dict = d_ny
+  local p_ny1 = require("prometheus").init("ny_sync_dict")
+  local h_ny1 = p_ny1:histogram("ny_morph", "Morph", {"k"}, {1})
+  h_ny1:observe(0.5, {"old"})
+  p_ny1._counter:sync()
+
+  d_ny:set("__ngx_prom__v2_idx_lock", 777777, 5)
+  local p_ny2 = require("prometheus").init("ny_sync_dict")
+  local g_ny2 = p_ny2:gauge("ny_morph", "Morph gauge", {"k"})
+  local c_ny2 = p_ny2:counter("ny_def_c", "Non-yield sync counter", {"k"})
+  luaunit.assertFalse(g_ny2._meta_synced)
+  ngx.get_phase = function() return "log" end
+  c_ny2:inc(9, {"keep_deferred"})
+  p_ny2._counter:sync() -- non-yieldable sync() must NOT drop _deferred!
+  ngx.get_phase = orig_end_phase
+  luaunit.assertEquals(p_ny2._deferred_count, 1)
+  d_ny:delete("__ngx_prom__v2_idx_lock")
+  ngx.get_phase = function() return "timer" end
+  p_ny2._counter:sync() -- heals g_ny2._meta_synced AND flushes c_ny2!
+  ngx.get_phase = function() return "log" end
+  g_ny2:set(42, {"healed"})
+  ngx.get_phase = orig_end_phase
+  local ny_s = parse_samples(p_ny2)
+  luaunit.assertTrue(g_ny2._meta_synced)
+  luaunit.assertEquals(ny_s['ny_def_c{k="keep_deferred"}'], 9)
+  luaunit.assertEquals(ny_s['ny_morph{k="healed"}'], 42)
+  luaunit.assertEquals(ny_s["nginx_metric_errors_total"], 0)
+
+  -- Lock OOM ("no memory") under on_full="overflow" fires on_full_callback and routes to __overflow__
+  local d_ov_oom = setmetatable({now_fn = function() return t_def end}, SimpleDict)
+  ngx.shared.ov_lock_oom_dict = d_ov_oom
+  local ov_oom_cbs = 0
+  local p_ov_oom = require("prometheus").init("ov_lock_oom_dict", {
+    on_full = "overflow",
+    on_full_callback = function() ov_oom_cbs = ov_oom_cbs + 1 end,
+  })
+  local c_ov_oom = p_ov_oom:counter("ov_lock_oom_c", "Overflow on lock OOM", {"k"})
+  local orig_ov_add = d_ov_oom.add
+  d_ov_oom.add = function(sd, k, v, exp)
+    if k == "__ngx_prom__v2_idx_lock" then
+      return false, "no memory", false
+    end
+    return orig_ov_add(sd, k, v, exp)
+  end
+  c_ov_oom:inc(6, {"blocked_by_lock_oom"})
+  d_ov_oom.add = orig_ov_add
+  p_ov_oom._counter:sync()
+  local ov_s = parse_samples(p_ov_oom)
+  luaunit.assertEquals(ov_oom_cbs, 1)
+  luaunit.assertEquals(ov_s['ov_lock_oom_c{k="__overflow__"}'], 6)
+  ngx.logs = nil
+
   ngx.now = orig_now
 end
 
