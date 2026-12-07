@@ -33,9 +33,9 @@ of changes.
     suffixes or raw `shdict` value keys (shared dictionary entries now use a
     compact binary key layout).
   - Added `watermark_free_ratio` (default `0.05` / 5% admission threshold, with
-    a default floor of `min(64 KiB, 10% of capacity)`, a ceiling of `8 MiB`, and
-    a halved `0.5x` rejection threshold while reusable scan positions exist in
-    the free-stack; set `0` to disable), `on_full` (`"drop_new"` by default, or
+    a default floor of `min(64 KiB, 10% of capacity)` and a ceiling of `8 MiB`,
+    while allowing recycled positions in `F<top>` to be reused via non-evicting
+    `safe_set`; set `0` to disable), `on_full` (`"drop_new"` by default, or
     `"overflow"`), `max_series_per_metric`, and `on_full_callback` options to
     avoid evicting active series during normal cardinality spikes (full
     dictionary exhaustion or `watermark_free_ratio = 0` can still trigger

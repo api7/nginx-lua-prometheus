@@ -580,6 +580,14 @@ local function resolve_series(self, label_values)
     return nil, ov_err or ERR_MSG_LRU_EVICTION
   end
 
+  if not self.is_error_metric and self._meta_synced == false then
+    if store:put_metric_meta(
+        self.name, self.typ, self.help, self.le_suffixes, false, self._meta_cutoff_sid) then
+      self._meta_synced = true
+      self._meta_cutoff_sid = nil
+    end
+  end
+
   local sid, sid_bytes, store_err, revived = store:get_or_create(
     self.name, label_suffix, self.max_slot, self.exptime,
     ERR_MSG_LRU_EVICTION, self.max_series, self.typ ~= TYPE_GAUGE)
@@ -601,7 +609,7 @@ local function resolve_series(self, label_values)
     return nil, store_err
   end
 
-  if not self.is_error_metric then
+  if not self.is_error_metric and self._meta_synced ~= false then
     store:put_metric_meta(self.name, self.typ, self.help, self.le_suffixes, true)
   end
 
@@ -1021,7 +1029,12 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
   end
 
   if name ~= self.error_metric_name then
-    self.key_index:put_metric_meta(name, typ, help, le_suffixes)
+    local synced, cutoff_sid = self.key_index:put_metric_meta(name, typ, help, le_suffixes)
+    metric._meta_synced = (synced == true)
+    if not synced then
+      metric._meta_cutoff_sid = cutoff_sid
+      self._has_unsynced_meta = true
+    end
   end
 
   ensure_overflow_entry(self, metric)
@@ -1423,6 +1436,23 @@ function Prometheus:metric_data(options)
   local encode_u48 = resty_counter_lib.encode_u48
   local unpack_srecord = series_store_lib.unpack_srecord
 
+  if self._has_unsynced_meta then
+    local still_unsynced = false
+    for _, mname in ipairs(self.metric_order) do
+      local m = self.registry[mname]
+      if m and not m.is_error_metric and m._meta_synced == false then
+        if store:put_metric_meta(
+            m.name, m.typ, m.help, m.le_suffixes, false, m._meta_cutoff_sid) then
+          m._meta_synced = true
+          m._meta_cutoff_sid = nil
+        else
+          still_unsynced = true
+        end
+      end
+    end
+    self._has_unsynced_meta = still_unsynced
+  end
+
   local max_pos = store:get_max_pos()
   local grouped = {}
   local grouped_idx_by_lsuf = {}
@@ -1488,7 +1518,9 @@ function Prometheus:metric_data(options)
       local series_list = grouped[mname]
       local m = self.registry[mname]
       if series_list and m then
-        store:put_metric_meta(m.name, m.typ, m.help, m.le_suffixes, true)
+        if m._meta_synced ~= false then
+          store:put_metric_meta(m.name, m.typ, m.help, m.le_suffixes, true)
+        end
         out_n = emit_metric_family(self, m, series_list, output, out_n)
       end
     end

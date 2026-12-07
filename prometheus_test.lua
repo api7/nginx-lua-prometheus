@@ -1453,6 +1453,7 @@ function TestPrometheus.testOverflowMonotonicUnderDirectInputAndWatermarkReset()
   -- reset() while below soft watermark must still recreate __overflow__ sink
   d.free_bytes = 100
   c:reset()
+  d:set("__ngx_prom__v2_free_top", 0)
   c:inc(3, {"any"})
   luaunit.assertEquals(parse_samples(p)['ov_exp{k="__overflow__"}'], 3)
   ngx.shared.ov_mono_metrics = nil
@@ -2499,6 +2500,170 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   local mp_cached = p.key_index:get_max_pos()
   luaunit.assertTrue(mp_cached >= 1)
   luaunit.assertNil(d:get("__ngx_prom__v2_max_pos"))
+
+  -- 6. OOM reclaim cursor fallback advances past >1024 permanent series without ERR spam
+  local t_cur = 5000
+  local dc = setmetatable({
+    cap_bytes = 1048576,
+    free_bytes = 1048576,
+    now_fn = function() return t_cur end,
+  }, SimpleDict)
+  ngx.shared.oom_cur_dict = dc
+  local orig_now = ngx.now
+  ngx.now = function() return t_cur end
+  local pc = require("prometheus").init("oom_cur_dict", {watermark_free_ratio = 0})
+  local c_perm = pc:counter("perm_1k", "Perm", {"k"})
+  local c_tail_exp = pc:counter("tail_exp", "Tail exp", {"k"}, 2)
+  for i = 1, 1040 do
+    c_perm:inc(1, {"p" .. i})
+  end
+  for i = 1, 10 do
+    c_tail_exp:inc(1, {"e" .. i})
+  end
+  dc:delete("__ngx_prom__v2_reclaim_cur")
+  t_cur = 5010 -- expire e1..e10 at pos 1041..1050
+  ngx.logs = nil
+  local orig_dc_safe_set = dc.safe_set
+  local freed_any = false
+  local orig_dc_del = dc.delete
+  dc.delete = function(sd, k)
+    if type(k) == "string" and k:sub(1, 2) == "\255S" then
+      freed_any = true
+    end
+    return orig_dc_del(sd, k)
+  end
+  dc.safe_set = function(sd, k, v, exp)
+    if not freed_any then
+      return nil, "no memory", false
+    end
+    return orig_dc_safe_set(sd, k, v, exp)
+  end
+  -- First attempt scans pos 1..1024 (all permanent) and records local_reclaim_cursor=1024
+  c_tail_exp:inc(1, {"fresh_after_1k"})
+  luaunit.assertFalse(freed_any)
+  t_cur = 5011 -- past 0.2s cooldown: second attempt scans 1025..1050 and reclaims e1..e10!
+  c_tail_exp:inc(9, {"fresh_after_1k"})
+  dc.safe_set = orig_dc_safe_set
+  dc.delete = orig_dc_del
+  pc._counter:sync()
+  luaunit.assertTrue(freed_any)
+  luaunit.assertEquals(parse_samples(pc)['tail_exp{k="fresh_after_1k"}'], 9)
+  for _, line in ipairs(ngx.logs or {}) do
+    luaunit.assertNotStrContains(line, "reclaim_cursor")
+  end
+  ngx.logs = nil
+
+  -- 7. Expiring histogram reclaims and admits new series even when free_bytes == 0
+  local dw = setmetatable({
+    cap_bytes = 1048576,
+    free_bytes = 1048576,
+    now_fn = function() return t_cur end,
+  }, SimpleDict)
+  ngx.shared.wm_hist_dict = dw
+  local pw = require("prometheus").init("wm_hist_dict", {watermark_free_ratio = 0.1})
+  local hw = pw:histogram("wm_hist", "WM hist", {"k"}, {0.1, 1, 5}, 2)
+  hw:observe(0.5, {"old1"})
+  hw:observe(2.0, {"old2"})
+  pw._counter:sync()
+  t_cur = 5020 -- expire old1 and old2
+  -- Simulate slab free_space() == 0 (all 4K pages partitioned into 128B slabs, slots reusable)
+  dw.free_bytes = nil
+  dw.free_space = function() return 0 end
+  hw:observe(0.05, {"admitted_from_reclaim"})
+  pw._counter:sync()
+  luaunit.assertEquals(
+    parse_samples(pw)['wm_hist_count{k="admitted_from_reclaim"}'], 1)
+
+  -- 8. init_worker honors timeout_sec when ngx.update_time exists, while log stays <= 8 tries
+  local di = setmetatable({}, SimpleDict)
+  di:set("__ngx_prom__key_count", 1)
+  ngx.shared.init_wait_dict = di
+  local orig_phase = ngx.get_phase
+  ngx.update_time = function() end
+  local init_lock_tries = 0
+  local orig_di_add = di.add
+  di.add = function(sd, k, v, exp)
+    if k == "__ngx_prom__v2_idx_lock" then
+      init_lock_tries = init_lock_tries + 1
+      if init_lock_tries <= 20 then
+        return false, "exists", false
+      end
+    end
+    return orig_di_add(sd, k, v, exp)
+  end
+  ngx.logs = nil
+  local pi = require("prometheus").init("init_wait_dict")
+  di.add = orig_di_add
+  luaunit.assertTrue(init_lock_tries > 20)
+  luaunit.assertEquals(#(ngx.logs or {}), 0)
+  luaunit.assertEquals(di:get("nginx_metric_errors_total"), 0)
+
+  -- In log phase, lock acquisition strictly stops at 8 attempts even with ngx.update_time set
+  local ci = pi:counter("log_lock_c", "Log lock", {"k"})
+  ngx.get_phase = function() return "log" end
+  local log_tries = 0
+  di.add = function(sd, k, v, exp)
+    if k == "__ngx_prom__v2_idx_lock" then
+      log_tries = log_tries + 1
+      return false, "exists", false
+    end
+    return orig_di_add(sd, k, v, exp)
+  end
+  ci:inc(1, {"v"})
+  di.add = orig_di_add
+  ngx.get_phase = orig_phase
+  ngx.update_time = nil
+  luaunit.assertEquals(log_tries, 8)
+  ngx.logs = nil
+
+  -- 9. P<pos> OOM never publishes uncommitted dkey; revival logs next_sid forcible eviction;
+  --    and pre-added max_slot=0 series widens max_slot when observed as a histogram.
+  local dp = setmetatable({
+    now_fn = function() return t_cur end,
+  }, SimpleDict)
+  ngx.shared.pub_order_dict = dp
+  local pp = require("prometheus").init("pub_order_dict")
+  local cp = pp:counter("pub_c", "Pub order", {"k"}, 2)
+  local saw_uncommitted_dkey = false
+  local orig_dp_safe_set = dp.safe_set
+  dp.safe_set = function(sd, k, v, exp)
+    if type(k) == "string" and k:sub(1, 2) == "\255P" then
+      if sd:get('\255Dpub_c\0{k="a"}') ~= nil then
+        saw_uncommitted_dkey = true
+      end
+      return nil, "no memory", false
+    end
+    return orig_dp_safe_set(sd, k, v, exp)
+  end
+  cp:inc(1, {"a"})
+  dp.safe_set = orig_dp_safe_set
+  luaunit.assertFalse(saw_uncommitted_dkey)
+  luaunit.assertNil(dp:get('\255Dpub_c\0{k="a"}'))
+  ngx.logs = nil
+
+  cp:inc(1, {"rev_ev"})
+  pp._counter:sync()
+  t_cur = 5030 -- expire rev_ev
+  dp.forcible_keys = {["__ngx_prom__v2_next_sid"] = true}
+  cp:inc(2, {"rev_ev"})
+  dp.forcible_keys = nil
+  luaunit.assertStrContains(table.concat(ngx.logs or {}, "\n"),
+    "updating next_sid in shdict caused lru eviction")
+  ngx.logs = nil
+
+  luaunit.assertNil(pp.key_index:add('widen_h{k="a"}', "eviction"))
+  local widen_sid = dp:get('\255Dwiden_h\0{k="a"}')
+  luaunit.assertNotNil(widen_sid)
+  local widen_sb = require("prometheus_resty_counter").encode_u48(widen_sid)
+  local hw2 = pp:histogram("widen_h", "Widen", {"k"}, {1, 10})
+  hw2:observe(5, {"a"})
+  pp._counter:sync()
+  luaunit.assertEquals(dp:get("\255V" .. widen_sb .. string.char(2)), 1)
+  hw2:reset()
+  for slot = 0, 3 do
+    luaunit.assertNil(dp:get("\255V" .. widen_sb .. string.char(slot)))
+  end
+  ngx.now = orig_now
 end
 
 os.exit(luaunit.run())

@@ -369,4 +369,24 @@ do
   end
 end
 
+-- Expiring multi-bucket histogram on tiny 64k dict must reclaim and admit on demand
+if tiny_64k_prom then
+  tiny_64k_prom.registry["tiny_c"]:reset()
+  tiny_64k_prom.registry["tiny_h"]:reset()
+  local th = tiny_64k_prom:histogram(
+    "tiny_exp_h", "Tiny exp hist", {"k"}, {0.01, 0.1, 0.5, 1, 5, 10}, 0.05)
+  local pad = string.rep("h", 80)
+  for i = 1, 200 do
+    th:observe(0.25, {"old_" .. i .. "_" .. pad})
+    th:observe(2.5, {"old_" .. i .. "_" .. pad})
+  end
+  tiny_64k_prom._counter:sync()
+  ngx.sleep(0.1)
+  th:observe(0.05, {"fresh_after_hist_exp"})
+  tiny_64k_prom._counter:sync()
+  local th_out = table.concat(tiny_64k_prom:metric_data())
+  assert(th_out:find('tiny_exp_h_count{k="fresh_after_hist_exp"} 1\n', 1, true),
+         "expiring histogram locked out new series under watermark slab pinning")
+end
+
 ngx.say("ok")

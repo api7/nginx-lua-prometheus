@@ -116,9 +116,11 @@ section of nginx configuration.
     registrations (`0` disables the watermark check). Defaults to `0.05` (5%,
     with a default floor of `min(64 KiB, 10% of capacity)` and ceiling of
     8 MiB; explicit positive ratios use `capacity * ratio` directly). While
-    reusable scan positions exist in the shared free-stack (`F<top>`), the
-    rejection threshold is halved (`0.5x`) so slab pages already partitioned for
-    recycled positions can be reused. This admission threshold avoids evicting
+    reusable scan positions exist in the shared free-stack (`F<top>`), new
+    series are allowed to reuse those recycled positions via non-evicting
+    `safe_set` (falling back to `on_full` if the target slab class has no free
+    slots) so slab pages already partitioned before deletion or TTL reclamation
+    remain usable. This admission threshold avoids evicting
     existing active series or cold histogram tail buckets during normal
     cardinality spikes; it is not an absolute guarantee against eviction — if
     the dictionary is completely exhausted (for example, `watermark_free_ratio = 0`
