@@ -2902,6 +2902,99 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   luaunit.assertEquals(ov_s['ov_lock_oom_c{k="__overflow__"}'], 6)
   ngx.logs = nil
 
+  -- 1. Concurrent coroutine sync() / metric_data() waits for in-flight _flushing_deferred
+  --    even after parent._deferred was detached, and mid-flight del()/reset() never resurrects!
+  local orig_co_sleep = ngx.sleep
+  local d_co = setmetatable({now_fn = function() return t_def end}, SimpleDict)
+  ngx.shared.co_sync_dict = d_co
+  local p_co = require("prometheus").init("co_sync_dict", {sync_interval = 0.001})
+  local c_co = p_co:counter("co_sync_c", "Coroutine sync serialization", {"k"})
+  d_co:set("__ngx_prom__v2_idx_lock", 555555, 5)
+  ngx.get_phase = function() return "log" end
+  c_co:inc(11, {"co_item"})
+  ngx.get_phase = function() return "timer" end
+  ngx.sleep = function() coroutine.yield() end
+  local co_a = coroutine.create(function() p_co._counter:sync() end)
+  local co_b = coroutine.create(function() return parse_samples(p_co) end)
+  luaunit.assertTrue(coroutine.resume(co_a))
+  luaunit.assertEquals(coroutine.status(co_a), "suspended")
+  luaunit.assertNil(p_co._deferred)
+  luaunit.assertEquals(p_co._deferred_count, 0)
+  luaunit.assertTrue(p_co._flushing_deferred)
+  -- Coroutine B enters parse_samples -> sync() while _deferred is already nil, and MUST wait!
+  luaunit.assertTrue(coroutine.resume(co_b))
+  luaunit.assertEquals(coroutine.status(co_b), "suspended")
+  d_co:delete("__ngx_prom__v2_idx_lock")
+  luaunit.assertTrue(coroutine.resume(co_a))
+  luaunit.assertEquals(coroutine.status(co_a), "dead")
+  local ok_cob, co_samples = coroutine.resume(co_b)
+  luaunit.assertTrue(ok_cob)
+  luaunit.assertEquals(coroutine.status(co_b), "dead")
+  luaunit.assertEquals(co_samples['co_sync_c{k="co_item"}'], 11)
+
+  -- Mid-flight del() while co_del is yielded inside flush_deferred_inner must NOT resurrect series
+  d_co:set("__ngx_prom__v2_idx_lock", 555555, 5)
+  ngx.get_phase = function() return "log" end
+  c_co:inc(19, {"vanish"})
+  ngx.get_phase = function() return "timer" end
+  local co_del = coroutine.create(function() p_co._counter:sync() end)
+  luaunit.assertTrue(coroutine.resume(co_del))
+  luaunit.assertEquals(coroutine.status(co_del), "suspended")
+  ngx.get_phase = orig_end_phase -- non-yielding phase so del() finishes while co_del is suspended
+  ngx.sleep = orig_co_sleep
+  d_co:delete("__ngx_prom__v2_idx_lock")
+  c_co:del({"vanish"})
+  ngx.get_phase = function() return "timer" end
+  luaunit.assertTrue(coroutine.resume(co_del))
+  luaunit.assertEquals(coroutine.status(co_del), "dead")
+  ngx.get_phase = orig_end_phase
+  luaunit.assertNil(parse_samples(p_co)['co_sync_c{k="vanish"}'])
+
+  -- Mid-flight reset() while co_rst is yielded inside flush_deferred_inner must NOT resurrect series
+  d_co:set("__ngx_prom__v2_idx_lock", 555555, 5)
+  ngx.get_phase = function() return "log" end
+  c_co:inc(23, {"vanish_rst"})
+  ngx.get_phase = function() return "timer" end
+  ngx.sleep = function() coroutine.yield() end
+  local co_rst = coroutine.create(function() p_co._counter:sync() end)
+  luaunit.assertTrue(coroutine.resume(co_rst))
+  luaunit.assertEquals(coroutine.status(co_rst), "suspended")
+  ngx.get_phase = orig_end_phase
+  ngx.sleep = orig_co_sleep
+  d_co:delete("__ngx_prom__v2_idx_lock")
+  c_co:reset()
+  ngx.get_phase = function() return "timer" end
+  luaunit.assertTrue(coroutine.resume(co_rst))
+  luaunit.assertEquals(coroutine.status(co_rst), "dead")
+  ngx.get_phase = orig_end_phase
+  luaunit.assertNil(parse_samples(p_co)['co_sync_c{k="vanish_rst"}'])
+
+  -- 2. Direct "__overflow__" observation while _meta_synced == false and exptime > 0 stays permanent
+  local d_ov_meta = setmetatable({now_fn = function() return t_def end}, SimpleDict)
+  ngx.shared.ov_meta_dict = d_ov_meta
+  d_ov_meta:set("__ngx_prom__v2_idx_lock", 444444, 5)
+  local p_ov_meta = require("prometheus").init("ov_meta_dict", {on_full = "overflow"})
+  local c_ov_meta = p_ov_meta:counter("ov_meta_c", "Overflow unsynced meta", {"k"}, 2)
+  luaunit.assertFalse(c_ov_meta._meta_synced)
+  luaunit.assertNil(c_ov_meta._overflow_ckey)
+  d_ov_meta:delete("__ngx_prom__v2_idx_lock")
+  ngx.get_phase = function() return "content" end
+  c_ov_meta:inc(5, {"__overflow__"})
+  ngx.get_phase = orig_end_phase
+  p_ov_meta._counter:sync()
+  t_def = t_def + 10
+  p_ov_meta.key_index:remove_expired_keys()
+  luaunit.assertEquals(parse_samples(p_ov_meta)['ov_meta_c{k="__overflow__"}'], 5)
+
+  -- 3. 65519..65532-byte metric_name (where mcnt_key > 65535B) is rejected cleanly without throwing
+  local huge_mname = string.rep("m", 65520)
+  luaunit.assertNil(p_co:counter(huge_mname, "Too long for mcnt_key"))
+  luaunit.assertStrContains(table.concat(ngx.logs or {}, "\n"), "exceeds maximum length")
+  luaunit.assertStrContains(
+    p_co.key_index:add(huge_mname, "eviction"),
+    "exceeds maximum 65535-byte shared_dict key length")
+  ngx.logs = nil
+
   ngx.now = orig_now
 end
 

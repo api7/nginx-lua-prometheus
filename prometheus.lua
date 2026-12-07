@@ -40,7 +40,6 @@ local math_floor = math.floor
 local math_huge = math.huge
 local math_max = math.max
 local math_min = math.min
-local ngx_sleep = ngx.sleep
 
 local YIELD_ITERATIONS = 200
 
@@ -225,6 +224,10 @@ local function check_metric_and_label_names(metric_name, label_names)
   end
   if not metric_name:match("^[a-zA-Z_:][a-zA-Z0-9_:]*$") then
     return "Metric name '" .. metric_name .. "' is invalid"
+  end
+  if #KEY_INDEX_PREFIX + 5 + #metric_name > 65535 then
+    return "Metric name '" .. string_sub(metric_name, 1, 64) ..
+      "...' exceeds maximum length"
   end
   if metric_name:find(KEY_INDEX_PREFIX) == 1 then
     return "Prefix '" .. KEY_INDEX_PREFIX .. "' is reserved for internal purposes"
@@ -453,7 +456,7 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
   end
 
   if parent.on_full == "overflow" and self.label_count > 0
-      and ckey == self._overflow_ckey then
+      and self._meta_synced ~= false and ckey == self._overflow_ckey then
     local ov, ov_err = get_live_overflow_entry(parent, self)
     if ov then
       return ov, nil
@@ -593,16 +596,6 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
   end
 
   local label_suffix = pre_label_suffix or format_label_suffix(self.label_names, label_values)
-  if parent.on_full == "overflow" and self.label_count > 0
-      and label_suffix == self._overflow_suffix then
-    local ov, ov_err = get_live_overflow_entry(parent, self)
-    if ov then
-      cache_put_hot(self, ckey, ov)
-      return ov, nil
-    end
-    return nil, ov_err, ckey, label_suffix
-  end
-
   if not self.is_error_metric and self._meta_synced == false then
     if self.typ ~= TYPE_GAUGE and can_defer_on_lock_timeout(ERR_LOCK_TIMEOUT) then
       return nil, ERR_LOCK_TIMEOUT, ckey, label_suffix
@@ -616,6 +609,16 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
     self._meta_synced = true
     self._meta_cutoff_sid = nil
     ensure_overflow_entry(parent, self)
+  end
+
+  if parent.on_full == "overflow" and self.label_count > 0
+      and label_suffix == self._overflow_suffix then
+    local ov, ov_err = get_live_overflow_entry(parent, self)
+    if ov then
+      cache_put_hot(self, ckey, ov)
+      return ov, nil
+    end
+    return nil, ov_err, ckey, label_suffix
   end
 
   local sid, sid_bytes, store_err, revived = store:get_or_create(
@@ -673,6 +676,12 @@ local function resolve_series(self, label_values)
   return resolve_series_by_key(self, ckey, nil, label_values)
 end
 
+local function next_op_seq(parent)
+  local seq = (parent._op_seq or 0) + 1
+  parent._op_seq = seq
+  return seq
+end
+
 local function defer_series_slots(self, ckey, label_suffix, slot0_delta,
                                   extra_slot, extra_delta)
   local parent = self.parent
@@ -696,12 +705,16 @@ local function defer_series_slots(self, ckey, label_suffix, slot0_delta,
       ckey = ckey,
       label_suffix = label_suffix,
       expire_at = exp_at,
+      seq = next_op_seq(parent),
       slots = {},
     }
     map[dkey] = item
     parent._deferred_count = parent._deferred_count + 1
-  elseif self.exptime and self.exptime > 0 then
-    item.expire_at = ngx.now() + self.exptime
+  else
+    item.seq = next_op_seq(parent)
+    if self.exptime and self.exptime > 0 then
+      item.expire_at = ngx.now() + self.exptime
+    end
   end
   local slots = item.slots
   slots[0] = (slots[0] or 0) + slot0_delta
@@ -737,6 +750,20 @@ local function sync_unsynced_meta(self)
   self._has_unsynced_meta = still_unsynced
 end
 
+local function is_deferred_item_live(parent, m, dkey, item)
+  if item.seq <= m._reset_seq then
+    return false
+  end
+  local del_map = parent._inflight_deleted
+  if del_map then
+    local del_seq = del_map[dkey]
+    if del_seq and item.seq <= del_seq then
+      return false
+    end
+  end
+  return true
+end
+
 local function flush_deferred_inner(parent)
   sync_unsynced_meta(parent)
   while parent._deferred_count > 0 and parent._deferred do
@@ -747,20 +774,28 @@ local function flush_deferred_inner(parent)
     if not c then
       return
     end
-    local now = ngx.now()
-    for _, item in pairs(map) do
-      if item.expire_at <= 0 or now < item.expire_at then
-        local m = item.metric
+    for dkey, item in pairs(map) do
+      local m = item.metric
+      if is_deferred_item_live(parent, m, dkey, item)
+          and (item.expire_at <= 0 or ngx.now() < item.expire_at) then
         local entry, err = resolve_series_by_key(m, item.ckey, item.label_suffix, nil)
-        if err then
-          m._log_error(err)
-        end
-        if entry then
-          if not entry.is_overflow and m.exptime and m.exptime > 0 then
-            c:touch_lease(entry.sid, m.exptime, entry.sid_bytes)
+        if not is_deferred_item_live(parent, m, dkey, item) then
+          if entry and not entry.is_overflow then
+            m._store:remove_series(
+              m.name, item.label_suffix, ERR_MSG_LRU_EVICTION, true)
+            invalidate_parent_lookups(parent)
           end
-          for slot, step in pairs(item.slots) do
-            c:incr_slot(entry.sid, slot, step, entry.sid_bytes)
+        else
+          if err then
+            m._log_error(err)
+          end
+          if entry then
+            if not entry.is_overflow and m.exptime and m.exptime > 0 then
+              c:touch_lease(entry.sid, m.exptime, entry.sid_bytes)
+            end
+            for slot, step in pairs(item.slots) do
+              c:incr_slot(entry.sid, slot, step, entry.sid_bytes)
+            end
           end
         end
       end
@@ -769,9 +804,7 @@ local function flush_deferred_inner(parent)
 end
 
 local function flush_deferred_series(parent)
-  if (not parent._has_unsynced_meta
-      and (parent._deferred_count == 0 or not parent._deferred))
-      or is_non_yield_request_phase() then
+  if is_non_yield_request_phase() then
     return
   end
   local phase = ngx.get_phase and ngx.get_phase() or nil
@@ -783,15 +816,20 @@ local function flush_deferred_series(parent)
       if not parent._flushing_deferred then
         break
       end
-      ngx_sleep(0.001)
+      ngx.sleep(0.001)
     end
     if parent._flushing_deferred then
       return
     end
   end
+  if not parent._has_unsynced_meta
+      and (parent._deferred_count == 0 or not parent._deferred) then
+    return
+  end
   parent._flushing_deferred = true
   local ok, err = pcall(flush_deferred_inner, parent)
   parent._flushing_deferred = false
+  parent._inflight_deleted = nil
   if not ok then
     parent:log_error("failed to flush deferred series: ", tostring(err))
   end
@@ -998,7 +1036,7 @@ local function sync_before_delete(self)
       self.parent._counter:sync()
     end
     ngx.log(ngx.INFO, "waiting ", self.parent.sync_interval, "s for counter to sync")
-    ngx_sleep(self.parent.sync_interval)
+    ngx.sleep(self.parent.sync_interval)
     if self.parent._counter then
       self.parent._counter:sync()
     end
@@ -1013,12 +1051,17 @@ local function del_metric_series(self, label_values)
   end
 
   sync_before_delete(self)
-  if self.parent._deferred then
-    local dkey = self.name .. "\0" .. ckey
-    if self.parent._deferred[dkey] then
-      self.parent._deferred[dkey] = nil
-      self.parent._deferred_count = self.parent._deferred_count - 1
+  local parent = self.parent
+  local dkey = self.name .. "\0" .. ckey
+  if parent._deferred and parent._deferred[dkey] then
+    parent._deferred[dkey] = nil
+    parent._deferred_count = parent._deferred_count - 1
+  end
+  if parent._flushing_deferred then
+    if not parent._inflight_deleted then
+      parent._inflight_deleted = {}
     end
+    parent._inflight_deleted[dkey] = next_op_seq(parent)
   end
 
   if self.is_error_metric and self.label_count == 0 then
@@ -1041,6 +1084,7 @@ end
 
 local function reset_metric(self)
   sync_before_delete(self)
+  self._reset_seq = next_op_seq(self.parent)
   if self.parent._deferred then
     for dk, item in pairs(self.parent._deferred) do
       if item.metric == self then
@@ -1178,6 +1222,7 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
     max_slot = max_slot,
     max_series = self.max_series_per_metric,
     is_error_metric = (name == self.error_metric_name),
+    _reset_seq = 0,
   }
 
   if typ < TYPE_HISTOGRAM then
@@ -1311,6 +1356,7 @@ function Prometheus.init(dict_name, options_or_prefix)
   self.peer_meta_cache = {}
   self._deferred = nil
   self._deferred_count = 0
+  self._op_seq = 0
   self.key_index = series_store_lib.new(
     self.dict, KEY_INDEX_PREFIX,
     self.remove_expired_keys_interval, self.auto_flush_expired,
@@ -1392,7 +1438,7 @@ do
     counter = counter + 1
     if counter >= YIELD_ITERATIONS then
       counter = 0
-      ngx_sleep(0)
+      ngx.sleep(0)
     end
   end
 end

@@ -304,7 +304,8 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
                                      max_cutoff_sid)
   local dict = self.dict
   local mkey = self.kp .. "M" .. metric_name
-  if #mkey > MAX_SHDICT_KEY_LEN then
+  if #mkey > MAX_SHDICT_KEY_LEN
+      or #self.prefix + 5 + #metric_name > MAX_SHDICT_KEY_LEN then
     return true
   end
   local existing = dict:get(mkey)
@@ -488,6 +489,9 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
                          error_metric_name, full_err_msg)
   local self = setmetatable({}, SeriesStore)
   prefix = prefix or "__ngx_prom__"
+  if type(prefix) ~= "string" or #prefix > 65000 then
+    error("Invalid key index prefix", 2)
+  end
   self.dict = shared_dict
   self.prefix = prefix
   -- Keep 1-byte "\255" prefix for the standard "__ngx_prom__" namespace so
@@ -666,13 +670,15 @@ local function release_series_pos_and_counts_locked(self, sid, pos, metric_name,
     log_ctl_write("active_series counter", ok_ac, sac_err, sf_ac)
   end
   local mcnt_key = self.prefix .. "mcnt:" .. metric_name
-  local mc, mc_err, f_mc = dict:incr(mcnt_key, -1, 0)
-  any_forcible = any_forcible or (f_mc == true)
-  log_ctl_write("metric series counter", mc ~= nil and mc_err == nil, mc_err, f_mc)
-  if mc and mc < 0 then
-    local ok_mc, smc_err, sf_mc = dict:set(mcnt_key, 0)
-    any_forcible = any_forcible or (sf_mc == true)
-    log_ctl_write("metric series counter", ok_mc, smc_err, sf_mc)
+  if #mcnt_key <= MAX_SHDICT_KEY_LEN then
+    local mc, mc_err, f_mc = dict:incr(mcnt_key, -1, 0)
+    any_forcible = any_forcible or (f_mc == true)
+    log_ctl_write("metric series counter", mc ~= nil and mc_err == nil, mc_err, f_mc)
+    if mc and mc < 0 then
+      local ok_mc, smc_err, sf_mc = dict:set(mcnt_key, 0)
+      any_forcible = any_forcible or (sf_mc == true)
+      log_ctl_write("metric series counter", ok_mc, smc_err, sf_mc)
+    end
   end
   return any_forcible
 end
@@ -1171,7 +1177,7 @@ function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
   local dict = self.dict
   local kp = self.kp
   local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
-  if #metric_name > MAX_SHDICT_KEY_LEN or #dkey > MAX_SHDICT_KEY_LEN then
+  if #self.prefix + 5 + #metric_name > MAX_SHDICT_KEY_LEN or #dkey > MAX_SHDICT_KEY_LEN then
     return nil, nil, "Series key exceeds maximum 65535-byte shared_dict key length", false
   end
   local sid = dict:get(dkey)
@@ -1216,7 +1222,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
   local dict = self.dict
   local kp = self.kp
   local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
-  if #metric_name > MAX_SHDICT_KEY_LEN or #dkey > MAX_SHDICT_KEY_LEN then
+  if #self.prefix + 5 + #metric_name > MAX_SHDICT_KEY_LEN or #dkey > MAX_SHDICT_KEY_LEN then
     return nil, nil, "Series key exceeds maximum 65535-byte shared_dict key length", false
   end
 
@@ -1700,7 +1706,7 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
   local dict = self.dict
   local kp = self.kp
   local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
-  if #metric_name > MAX_SHDICT_KEY_LEN or #dkey > MAX_SHDICT_KEY_LEN then
+  if #self.prefix + 5 + #metric_name > MAX_SHDICT_KEY_LEN or #dkey > MAX_SHDICT_KEY_LEN then
     return "Series key exceeds maximum 65535-byte shared_dict key length"
   end
 
