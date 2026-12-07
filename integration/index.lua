@@ -353,4 +353,20 @@ if wm_zero_64k_prom then
          "revival self-destructed when slab class was full")
 end
 
+do
+  local inf_h = p:histogram("inf_only_int_h", "Inf only hist", {"r"}, {})
+  assert(inf_h ~= nil, "empty bucket histogram registration failed")
+  inf_h:observe(3.5, {"/inf"})
+  p._counter:sync()
+  for _, inst in ipairs({p, peer}) do
+    local inf_out = table.concat(inst:metric_data())
+    assert(inf_out:find('inf_only_int_h_bucket{r="/inf",le="+Inf"} 1\n', 1, true),
+           "missing +Inf bucket for empty-buckets histogram")
+    assert(inf_out:find('inf_only_int_h_count{r="/inf"} 1\n', 1, true),
+           "missing _count for empty-buckets histogram")
+    assert(inf_out:find('inf_only_int_h_sum{r="/inf"} 3.5\n', 1, true),
+           "missing _sum for empty-buckets histogram")
+  end
+end
+
 ngx.say("ok")

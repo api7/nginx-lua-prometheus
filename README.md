@@ -112,14 +112,19 @@ section of nginx configuration.
     worker). Active series in the `cold` generation are promoted to `hot` on
     access without touching `lua_shared_dict` or wiping the active working set.
   * `watermark_free_ratio` (number): fraction of `lua_shared_dict` capacity
-    reserved as a safety watermark before rejecting brand-new series
+    reserved as an admission threshold before rejecting brand-new series
     registrations (`0` disables the watermark check). Defaults to `0.05` (5%,
     with a default floor of `min(64 KiB, 10% of capacity)` and ceiling of
     8 MiB; explicit positive ratios use `capacity * ratio` directly). While
     reusable scan positions exist in the shared free-stack (`F<top>`), the
     rejection threshold is halved (`0.5x`) so slab pages already partitioned for
-    recycled positions can be reused. This prevents unbounded cardinality spikes
-    from LRU-evicting existing active series or cold histogram tail buckets.
+    recycled positions can be reused. This admission threshold avoids evicting
+    existing active series or cold histogram tail buckets during normal
+    cardinality spikes; it is not an absolute guarantee against eviction — if
+    the dictionary is completely exhausted (for example, `watermark_free_ratio = 0`
+    or reserved headroom is consumed by lazy bucket / `__overflow__` writes),
+    eviction-capable operations such as lock `dict:add` or `dict:incr` can still
+    trigger LRU evictions, which are logged as `ERR` and reported after they occur.
   * `on_full` (string): policy when a new series cannot be registered due to
     dictionary watermark or `max_series_per_metric`. `"drop_new"` (default)
     drops only the new series and increments the error metric; `"overflow"`
@@ -141,6 +146,10 @@ section of nginx configuration.
     immediately without scanning. When `auto_flush_expired` is enabled, a
     shared marker throttles `flush_expired()` calls to at most once per
     interval across all workers sharing the dictionary (surviving reloads).
+    When configuring per-metric `exptime`, omit it or pass `0` to disable
+    expiration; when enabling expiration in production, set `exptime >= 3600`
+    seconds (hourly scale, and well above `sync_interval`) so leases cannot
+    expire before buffered worker increments are flushed.
   * `auto_flush_expired` (boolean): whether the cleanup also invokes
     `flush_expired()` on the shared dictionary to free expired lease entries
     from the slab allocator. Defaults to `true`. When `false`, expired series
@@ -171,6 +180,11 @@ section.
   along with the metric. Optional (pass `nil` if you still need to define
   label names).
 * `label_names` is an array of label names for the metric. Optional.
+* `exptime` is the optional series TTL in seconds. Omit or set to `0` to
+  disable expiration. **Production guidance:** when enabling expiration in
+  production, set `exptime` to at least **`3600` seconds** (hourly scale, and
+  well above `sync_interval`) to avoid misconfigurations such as `1`s/`5`s where
+  a series lease can expire before the worker counter flushes.
 
 [Naming section](https://prometheus.io/docs/practices/naming/) of Prometheus
 documentation provides good guidelines on choosing metric and label names.
@@ -203,6 +217,9 @@ section.
   along with the metric. Optional (pass `nil` if you still need to define
   label names).
 * `label_names` is an array of label names for the metric. Optional.
+* `exptime` is the optional series TTL in seconds. Omit or set to `0` to
+  disable expiration. **Production guidance:** when enabling expiration in
+  production, set `exptime` to at least **`3600` seconds** (hourly scale).
 
 Returns a `gauge` object that can later be set.
 
@@ -229,8 +246,17 @@ section.
 * `name` is the name of the metric.
 * `description` is the text description. Optional.
 * `label_names` is an array of label names for the metric. Optional.
-* `buckets` is an array of numbers defining bucket boundaries. Optional,
-  defaults to 20 latency buckets covering a range from 5ms to 10s (in seconds).
+* `buckets` is an array of numbers defining strictly increasing finite bucket
+  boundaries, up to a maximum of **`254` finite bucket boundaries** per
+  histogram (`{}` is also accepted for a `+Inf`-only histogram emitting
+  `_bucket{le="+Inf"}`, `_count`, and `_sum`). Optional, defaults to 19 finite
+  latency boundaries (20 buckets including `+Inf`) covering 5ms to 10s (in
+  seconds).
+* `exptime` is the optional series TTL in seconds. Omit or set to `0` to
+  disable expiration. **Production guidance:** when enabling expiration in
+  production, set `exptime` to at least **`3600` seconds** (hourly scale, and
+  well above `sync_interval`) to avoid misconfigurations such as `1`s/`5`s where
+  a series lease can expire before buffered observations are flushed.
 
 Returns a `histogram` object that can later be used to record samples. During
 exposition (`collect()` / `metric_data()`), observed histogram series emit all
@@ -452,6 +478,9 @@ dictionary.
 
 ### Storage and exposition notes (v2)
 
+- **Histogram bucket count limit (`<= 254`)**: each histogram supports `0` to
+  `254` finite `le` boundaries (plus the implicit `+Inf` bucket). Passing more
+  than `254` finite boundaries logs an error and returns `nil`.
 - **Complete zero-count leading histogram buckets**: `metric_data()` and
   `collect()` compute cumulative buckets from sparse per-bucket slots and emit
   every configured `le` boundary (including `0`-count leading buckets), ensuring

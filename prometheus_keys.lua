@@ -133,6 +133,14 @@ local function start_remove_expired_keys_timer(self, interval)
   end
 end
 
+local function log_ctl_write(op_desc, ok, err, forcible)
+  if not ok then
+    ngx.log(ngx.ERR, "error updating " .. op_desc .. " in shdict: " .. tostring(err))
+  elseif forcible then
+    ngx.log(ngx.ERR, "updating " .. op_desc .. " in shdict caused lru eviction")
+  end
+end
+
 local function acquire_lock(self, timeout_sec)
   local dict = self.dict
   local lock_key = self.lock_key
@@ -140,8 +148,11 @@ local function acquire_lock(self, timeout_sec)
   local can_yield = ngx.get_phase and can_yield_phases[ngx.get_phase()]
   if not can_yield then
     for _ = 1, NON_YIELD_LOCK_ATTEMPTS do
-      local ok, err = dict:add(lock_key, token, 5)
+      local ok, err, forcible = dict:add(lock_key, token, 5)
       if ok then
+        if forcible then
+          ngx.log(ngx.ERR, "acquiring index lock in shdict caused lru eviction")
+        end
         self._lock_token = token
         return token
       end
@@ -156,8 +167,11 @@ local function acquire_lock(self, timeout_sec)
   local deadline = ngx.now and (ngx.now() + wait_s) or nil
   local max_iters = 200000
   for i = 1, max_iters do
-    local ok, err = dict:add(lock_key, token, 5)
+    local ok, err, forcible = dict:add(lock_key, token, 5)
     if ok then
+      if forcible then
+        ngx.log(ngx.ERR, "acquiring index lock in shdict caused lru eviction")
+      end
       self._lock_token = token
       return token
     end
@@ -190,19 +204,25 @@ local function bump_del_ver(self)
   local init = math_max(self.known_del_ver or 0,
     math_floor((ngx.now and ngx.now() or 1) * 1000))
   local v, verr, forcible = self.dict:incr(self.del_ver_key, 1, init)
-  if v and v <= (self.known_del_ver or 0) then
+  if not v or verr then
+    log_ctl_write("del_ver", false, verr, forcible)
+    return nil, verr, forcible
+  end
+  if v <= (self.known_del_ver or 0) then
     local next_v = self.known_del_ver + 1
     local ok_s, serr, sf = self.dict:set(self.del_ver_key, next_v)
+    forcible = forcible or sf
     if not ok_s then
-      return nil, serr, forcible or sf
+      log_ctl_write("del_ver", false, serr, forcible)
+      return nil, serr, forcible
     end
     v = next_v
-    forcible = forcible or sf
   end
-  if v then
-    self.known_del_ver = v
+  if forcible then
+    log_ctl_write("del_ver", true, nil, true)
   end
-  return v, verr, forcible
+  self.known_del_ver = v
+  return v, nil, forcible
 end
 
 -- Packs/unpacks "<kp>S<sid>" binary record:
@@ -308,18 +328,31 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
       end
     end
   end
-  local wrote_meta, meta_err = set_fn(dict, mkey, buf)
-  release_lock(self, locked)
-  if wipe_old then
-    self:remove_metric(metric_name, cutoff_sid)
-    if not wrote_meta and meta_err == "no memory" then
-      local locked2 = acquire_lock(self, 2)
-      if locked2 then
-        set_fn(dict, mkey, buf)
-        release_lock(self, locked2)
-      end
+  if not wipe_old then
+    local wrote_meta, meta_err, meta_f = set_fn(dict, mkey, buf)
+    release_lock(self, locked)
+    if not warm_only then
+      log_ctl_write("metric metadata", wrote_meta, meta_err, meta_f)
     end
+    return
   end
+
+  release_lock(self, locked)
+  local rerr = self:remove_metric(metric_name, cutoff_sid)
+  if rerr then
+    ngx.log(ngx.ERR, "failed to clean old series on metric shape change for " ..
+      metric_name .. ": " .. tostring(rerr))
+    return
+  end
+  local locked2, lerr2 = acquire_lock(self, 2)
+  if not locked2 then
+    ngx.log(ngx.ERR, "failed to acquire lock to update metric metadata for " ..
+      metric_name .. ": " .. tostring(lerr2))
+    return
+  end
+  local wrote_meta, meta_err, meta_f = set_fn(dict, mkey, buf)
+  release_lock(self, locked2)
+  log_ctl_write("metric metadata", wrote_meta, meta_err, meta_f)
 end
 
 function SeriesStore:get_metric_meta(metric_name)
@@ -351,6 +384,8 @@ function SeriesStore:get_metric_meta(metric_name)
       le_suffixes[i] = string_sub(raw, idx + 2, idx + 1 + slen)
       idx = idx + 2 + slen
     end
+  elseif typ == 0x4 then
+    le_suffixes = {}
   end
   return {
     name = metric_name,
@@ -417,8 +452,8 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
   end
 
   -- Defensive cleanup if initialized on a reused v1 shared_dict (in-place v1->v2
-  -- hot reload is unsupported; flushes stale v1 entries and re-asserts lock_key
-  -- with the current owner token because flush_all() expires every entry).
+  -- hot reload is unsupported; flushes stale v1 entries and conditionally
+  -- re-acquires lock_key because flush_all() expires every entry).
   if shared_dict:get(self.schema_key) ~= 2 then
     local locked, lerr = acquire_lock(self, 2)
     if locked then
@@ -431,25 +466,31 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
           or shared_dict:get(prefix .. "key_1") ~= nil
         if not is_v2 and has_v1 and shared_dict.flush_all then
           shared_dict:flush_all()
-          local ok_l, lset_err = shared_dict:set(self.lock_key, locked, 5)
-          if not ok_l then
-            ngx.log(ngx.ERR, "failed to re-assert v2 schema lock: ", tostring(lset_err))
-          end
-          local ok_sc, sc_err = shared_dict:set(self.schema_key, 2)
-          if not ok_sc then
-            ngx.log(ngx.ERR, "failed to stamp v2 schema_ver: ", tostring(sc_err))
-          end
-          if shared_dict.flush_expired then
-            shared_dict:flush_expired()
+          local ok_l, lset_err, lf = shared_dict:add(self.lock_key, locked, 5)
+          if ok_l then
+            if lf then
+              ngx.log(ngx.ERR, "re-asserting v2 schema lock in shdict caused lru eviction")
+            end
+            local ok_sc, sc_err, scf = shared_dict:set(self.schema_key, 2)
+            log_ctl_write("v2 schema_ver", ok_sc, sc_err, scf)
+            if shared_dict.flush_expired then
+              shared_dict:flush_expired()
+            end
+          else
+            self._lock_token = nil
+            locked = nil
+            if lset_err ~= "exists" then
+              ngx.log(ngx.ERR, "failed to re-assert v2 schema lock: ", tostring(lset_err))
+            end
           end
         else
-          local ok_sc, sc_err = shared_dict:set(self.schema_key, 2)
-          if not ok_sc then
-            ngx.log(ngx.ERR, "failed to stamp v2 schema_ver: ", tostring(sc_err))
-          end
+          local ok_sc, sc_err, scf = shared_dict:set(self.schema_key, 2)
+          log_ctl_write("v2 schema_ver", ok_sc, sc_err, scf)
         end
       end
-      release_lock(self, locked)
+      if locked then
+        release_lock(self, locked)
+      end
     else
       ngx.log(ngx.ERR, "failed to acquire lock for v2 schema init: ", tostring(lerr))
     end
@@ -466,12 +507,10 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
   return self
 end
 
--- Reads max_pos while self-healing if v2_max_pos was LRU-evicted.
+-- Reads max_pos without mutating shdict unlocked (repairs happen under idx_lock).
 function SeriesStore:get_max_pos()
-  local dict = self.dict
-  local mp = dict:get(self.max_pos_key) or 0
+  local mp = self.dict:get(self.max_pos_key) or 0
   if mp < self.known_max_pos then
-    dict:set(self.max_pos_key, self.known_max_pos)
     return self.known_max_pos
   end
   self.known_max_pos = mp
@@ -504,30 +543,42 @@ local function delete_series_locked(self, sid, sid_bytes, sval)
   local pkey = kp .. "P" .. encode_u48(pos)
   if dict:get(pkey) == sid then
     dict:delete(pkey)
-    local top, err = dict:incr(self.free_top_key, 1, 0)
+    local top, err, f_ft = dict:incr(self.free_top_key, 1, 0)
+    log_ctl_write("free_top", top ~= nil and err == nil, err, f_ft)
     if top and not err then
       local set_fn = dict.safe_set or dict.set
-      local ok_f = set_fn(dict, kp .. "F" .. encode_u48(top), pos)
+      local ok_f, err_f, f_f = set_fn(dict, kp .. "F" .. encode_u48(top), pos)
       if not ok_f then
-        dict:incr(self.free_top_key, -1, 0)
+        if err_f ~= "no memory" then
+          log_ctl_write("free_stack slot", false, err_f, f_f)
+        end
+        local rb_top, rb_err, f_rb = dict:incr(self.free_top_key, -1, 0)
+        log_ctl_write("free_top", rb_top ~= nil and rb_err == nil, rb_err, f_rb)
         if pos == dict:get(self.max_pos_key) then
-          local np = dict:incr(self.max_pos_key, -1, 0)
+          local np, np_err, f_np = dict:incr(self.max_pos_key, -1, 0)
+          log_ctl_write("max_pos", np ~= nil and np_err == nil, np_err, f_np)
           if np and np < self.known_max_pos then
             self.known_max_pos = np
           end
         end
+      elseif f_f then
+        log_ctl_write("free_stack slot", true, nil, true)
       end
     end
   end
 
-  local ac = dict:incr(self.active_cnt_key, -1, 0)
+  local ac, ac_err, f_ac = dict:incr(self.active_cnt_key, -1, 0)
+  log_ctl_write("active_series counter", ac ~= nil and ac_err == nil, ac_err, f_ac)
   if ac and ac < 0 then
-    dict:set(self.active_cnt_key, 0)
+    local ok_ac, sac_err, sf_ac = dict:set(self.active_cnt_key, 0)
+    log_ctl_write("active_series counter", ok_ac, sac_err, sf_ac)
   end
   local mcnt_key = self.prefix .. "mcnt:" .. metric_name
-  local mc = dict:incr(mcnt_key, -1, 0)
+  local mc, mc_err, f_mc = dict:incr(mcnt_key, -1, 0)
+  log_ctl_write("metric series counter", mc ~= nil and mc_err == nil, mc_err, f_mc)
   if mc and mc < 0 then
-    dict:set(mcnt_key, 0)
+    local ok_mc, smc_err, sf_mc = dict:set(mcnt_key, 0)
+    log_ctl_write("metric series counter", ok_mc, smc_err, sf_mc)
   end
   return true
 end
@@ -564,6 +615,9 @@ local function alloc_monotonic_sid_locked(self)
     new_sid, sid_err, sf2 = dict:incr(self.next_sid_key, 1, new_sid)
     forcible = forcible or sf2
     if not new_sid or sid_err then
+      if sid_err == "no memory" then
+        return nil, "no memory", forcible
+      end
       return nil, "Unexpected error repairing sid: " .. tostring(sid_err), forcible
     end
   end
@@ -632,12 +686,10 @@ local function reclaim_expired_batch_locked(self, max_scan)
     end
   end
   local set_fn = dict.safe_set or dict.set
-  set_fn(dict, self.reclaim_cursor_key, cur)
+  local ok_cur, cur_err, f_cur = set_fn(dict, self.reclaim_cursor_key, cur)
+  log_ctl_write("reclaim_cursor", ok_cur, cur_err, f_cur)
   if reclaimed > 0 then
     bump_del_ver(self)
-  end
-  if self.auto_flush_expired and dict.flush_expired then
-    dict:flush_expired(256)
   end
   return reclaimed
 end
@@ -1159,8 +1211,9 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     end
 
     if not pos then
-      local pos_err
-      pos, pos_err, f2 = dict:incr(self.max_pos_key, 1, 0)
+      local pos_err, f_pos
+      pos, pos_err, f_pos = dict:incr(self.max_pos_key, 1, 0)
+      f2 = f2 or f_pos
       if not pos or pos_err then
         return false, "Unexpected error allocating pos: " .. tostring(pos_err),
           (pos_err == "no memory")
@@ -1328,13 +1381,9 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     self.known_max_pos = pos
   end
   local ac_val, ac_err, f_ac = dict:incr(self.active_cnt_key, 1, 0)
-  if not ac_val or ac_err then
-    ngx.log(ngx.ERR, "error updating active_series counter in shdict: ", tostring(ac_err))
-  end
+  log_ctl_write("active_series counter", ac_val ~= nil and ac_err == nil, ac_err, f_ac)
   local mc_val, mc_err, f_mc = dict:incr(self.prefix .. "mcnt:" .. metric_name, 1, 0)
-  if not mc_val or mc_err then
-    ngx.log(ngx.ERR, "error updating metric series counter in shdict: ", tostring(mc_err))
-  end
+  log_ctl_write("metric series counter", mc_val ~= nil and mc_err == nil, mc_err, f_mc)
 
   release_lock(self, locked)
 
@@ -1609,12 +1658,15 @@ local function scan_and_reclaim_expired(self)
   local max_pos = self:get_max_pos()
   local batch = {}
   local batch_n = 0
+  local skipped_series = 0
+  local first_batch_logged = 0
+  local last_skip_err
 
   local function flush_expired_batch()
     if batch_n == 0 then
       return
     end
-    local locked = acquire_lock(self)
+    local locked, lerr = acquire_lock(self)
     if locked then
       local reclaimed_any = false
       for i = 1, batch_n do
@@ -1634,6 +1686,13 @@ local function scan_and_reclaim_expired(self)
       end
       release_lock(self, locked)
     else
+      last_skip_err = lerr
+      if skipped_series == 0 then
+        first_batch_logged = batch_n
+        ngx.log(ngx.ERR, "skipping expired series cleanup batch (" .. batch_n ..
+          " series): " .. tostring(lerr))
+      end
+      skipped_series = skipped_series + batch_n
       for i = 1, batch_n do
         batch[i] = nil
       end
@@ -1646,6 +1705,10 @@ local function scan_and_reclaim_expired(self)
       flush_expired_batch()
       ngx.sleep(0)
       if ngx.worker.exiting and ngx.worker.exiting() then
+        if skipped_series > first_batch_logged then
+          ngx.log(ngx.ERR, "skipped " .. skipped_series ..
+            " expired series in total during cleanup: " .. tostring(last_skip_err))
+        end
         return
       end
     end
@@ -1668,6 +1731,10 @@ local function scan_and_reclaim_expired(self)
   end
 
   flush_expired_batch()
+  if skipped_series > first_batch_logged then
+    ngx.log(ngx.ERR, "skipped " .. skipped_series ..
+      " expired series in total during cleanup: " .. tostring(last_skip_err))
+  end
 end
 
 function SeriesStore:remove_expired_keys()

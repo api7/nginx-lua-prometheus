@@ -10,9 +10,9 @@
 --   4. Replacing per-request TTL renewals across 19 keys with a single coalesced
 --      per-series lease key ("\255L<sid>").
 --   5. Eliminating O(N log N) table.sort() and per-line PCRE regexes at scrape.
---   6. Guarding shared-dict free space via watermark protection (`on_full =
---      "drop_new"` by default, or `"overflow"`) so high-cardinality floods never
---      evict active series or cold histogram tail buckets.
+--   6. Guarding shared-dict free space via a watermark admission threshold
+--      (`on_full = "drop_new"` by default, or `"overflow"`) to avoid evicting
+--      active series or cold histogram tail buckets during cardinality bursts.
 
 local resty_counter_lib = require("prometheus_resty_counter")
 local series_store_lib = require("prometheus_keys")
@@ -945,7 +945,7 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
       return
     end
     b_count = #raw_buckets
-    if b_count == 0 or b_count > 254 then
+    if b_count > 254 then
       self:log_error("Invalid bucket count in " .. name)
       return
     end
@@ -1031,6 +1031,9 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
   return metric
 end
 
+-- Initialize the Prometheus module (call once from init_worker_by_lua_block, or
+-- init_by_lua_block + init_worker). When enabling metric TTLs (`exptime`) in
+-- production, prefer >= 3600s (hourly scale, well above `sync_interval`).
 function Prometheus.init(dict_name, options_or_prefix)
   if ngx.get_phase() ~= "init" and ngx.get_phase() ~= "init_worker" then
     error("Prometheus.init can only be called from " ..
@@ -1167,14 +1170,22 @@ function Prometheus:init_worker(sync_interval)
   self.key_index:start_timer()
 end
 
+-- Register a counter. Omit `exptime` or pass `0` to disable TTL expiration; in
+-- production, set `exptime >= 3600` (seconds, well above `sync_interval`).
 function Prometheus:counter(name, help, label_names, exptime)
   return register(self, name, help, label_names, nil, TYPE_COUNTER, exptime)
 end
 
+-- Register a gauge. Omit `exptime` or pass `0` to disable TTL expiration; in
+-- production, set `exptime >= 3600` (seconds).
 function Prometheus:gauge(name, help, label_names, exptime)
   return register(self, name, help, label_names, nil, TYPE_GAUGE, exptime)
 end
 
+-- Register a histogram (`buckets` supports `0..254` finite boundaries; `{}`
+-- emits `+Inf`, `_count`, and `_sum`). Omit `exptime` or pass `0` to disable
+-- TTL expiration; in production, set `exptime >= 3600` (seconds, well above
+-- `sync_interval`).
 function Prometheus:histogram(name, help, label_names, buckets, exptime)
   return register(self, name, help, label_names, buckets, TYPE_HISTOGRAM, exptime)
 end
@@ -1288,7 +1299,7 @@ local function emit_metric_family(self, m, series_list, output, out_n)
   if m.typ == TYPE_HISTOGRAM then
     local b_count = m.bucket_count
     local le_suffixes = m.le_suffixes
-    if not le_suffixes or b_count <= 0 then
+    if b_count == nil or b_count < 0 or (b_count > 0 and not le_suffixes) then
       return out_n
     end
     for i = 1, #series_list do

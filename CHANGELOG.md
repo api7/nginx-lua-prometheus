@@ -20,18 +20,26 @@ of changes.
     the Prometheus text format specification, keeping buckets monotonically
     non-decreasing under prefix sums. For high-latency or sparse histograms,
     this may increase scrape exposition payload size and downstream TSDB active
-    series count compared to 1.x.
+    series count compared to 1.x. Each histogram supports `0` to `254` finite
+    bucket boundaries (`{}` emits `+Inf`, `_count`, and `_sum`; `> 254` finite
+    boundaries are rejected).
+  - When enabling per-metric TTL expiration (`exptime`), omit or set `0` to
+    disable expiration, and use `exptime >= 3600` seconds in production (hourly
+    scale, well above `sync_interval`) so leases do not expire before worker
+    counter synchronization.
   - Default `lookup_max_size` increased from `1000` to `4096` per generation in
     a two-generation (`hot`/`cold`) worker cache (up to `8192` series/metric).
   - `key_index:list()` returns logical series names instead of internal bucket
     suffixes or raw `shdict` value keys (shared dictionary entries now use a
     compact binary key layout).
-  - Added `watermark_free_ratio` (default `0.05` / 5% reserved headroom, with a
-    default floor of `min(64 KiB, 10% of capacity)`, a ceiling of `8 MiB`, and a
-    halved `0.5x` rejection threshold while reusable scan positions exist in the
-    free-stack; set `0` to disable), `on_full` (`"drop_new"` by default, or
+  - Added `watermark_free_ratio` (default `0.05` / 5% admission threshold, with
+    a default floor of `min(64 KiB, 10% of capacity)`, a ceiling of `8 MiB`, and
+    a halved `0.5x` rejection threshold while reusable scan positions exist in
+    the free-stack; set `0` to disable), `on_full` (`"drop_new"` by default, or
     `"overflow"`), `max_series_per_metric`, and `on_full_callback` options to
-    protect active series from LRU eviction on cardinality spikes.
+    avoid evicting active series during normal cardinality spikes (full
+    dictionary exhaustion or `watermark_free_ratio = 0` can still trigger
+    lock/control-key LRU eviction, logged at `ERR` level).
   - `metric_data()` and `collect()` emit locally registered metric families in
     registration order (followed by peer-only metric families in first-seen
     scan-position order, and series in dense scan-position order) without global

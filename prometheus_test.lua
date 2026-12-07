@@ -1696,12 +1696,20 @@ function TestPrometheus:testBatchedExpiryReclaimSharedTimerGuardAndShdictWriteCh
 end
 
 function TestPrometheus.testWatermarkFlushCooldownOverflowFilterAndKeyIndexDefaults()
-  -- 1. Watermark flush_expired cooldown prevents per-request scan when has_exp is set
+  -- 1. Watermark reclaim cooldown prevents per-request scan and never calls flush_expired inline
   local d = setmetatable({cap_bytes = 1048576, free_bytes = 1048576}, SimpleDict)
   local flushes = 0
+  local reclaim_scans = 0
+  local orig_safe_set = d.safe_set
   d.flush_expired = function(sd, n)
     flushes = flushes + 1
     return SimpleDict.flush_expired(sd, n)
+  end
+  d.safe_set = function(sd, k, v, exp)
+    if k == "__ngx_prom__v2_reclaim_cur" then
+      reclaim_scans = reclaim_scans + 1
+    end
+    return orig_safe_set(sd, k, v, exp)
   end
   ngx.shared.wm_cd_metrics = d
   local p = require("prometheus").init("wm_cd_metrics", {
@@ -1714,7 +1722,8 @@ function TestPrometheus.testWatermarkFlushCooldownOverflowFilterAndKeyIndexDefau
   for i = 1, 50 do
     c_exp:inc(1, {"flood_" .. i})
   end
-  luaunit.assertEquals(flushes, 1)
+  luaunit.assertEquals(flushes, 0)
+  luaunit.assertEquals(reclaim_scans, 1)
 
   -- 2. Non-capacity error (oversized key) must NOT route into __overflow__
   p._counter:sync()
@@ -2365,6 +2374,131 @@ function TestKeyIndex:testRemoveExpiredKeysStopsWhenExiting()
   ngx.worker.exiting = orig_exiting
   ngx.sleep = Nginx.sleep
   luaunit.assertEquals(yields, 1)
+end
+
+function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
+  local d = setmetatable({}, SimpleDict)
+  ngx.shared.empty_hist_dict = d
+  local p = require("prometheus").init("empty_hist_dict")
+  local peer = require("prometheus").init("empty_hist_dict")
+
+  -- 1. Empty bucket array {} emits +Inf, _count, and _sum (locally and via peer meta)
+  local h0 = p:histogram("inf_only_h", "Inf only", nil, {})
+  local h0_lbl = p:histogram("inf_lbl_h", "Inf labeled", {"r"}, {})
+  luaunit.assertNotNil(h0)
+  luaunit.assertNotNil(h0_lbl)
+  h0:observe(2.5)
+  h0_lbl:observe(0.5, {"/a"})
+  h0_lbl:observe(1.5, {"/a"})
+  p._counter:sync()
+
+  for _, inst in ipairs({p, peer}) do
+    local s = parse_samples(inst)
+    luaunit.assertEquals(s['inf_only_h_bucket{le="+Inf"}'], 1)
+    luaunit.assertEquals(s["inf_only_h_count"], 1)
+    luaunit.assertEquals(s["inf_only_h_sum"], 2.5)
+    luaunit.assertEquals(s['inf_lbl_h_bucket{r="/a",le="+Inf"}'], 2)
+    luaunit.assertEquals(s['inf_lbl_h_count{r="/a"}'], 2)
+    luaunit.assertEquals(s['inf_lbl_h_sum{r="/a"}'], 2)
+  end
+
+  -- > 254 finite buckets and non-array tables are still rejected
+  local b255 = {}
+  for i = 1, 255 do
+    b255[i] = i
+  end
+  luaunit.assertNil(p:histogram("too_many_b", "Too many", nil, b255))
+  luaunit.assertNil(p:histogram("bad_map_b", "Bad map", nil, {foo = 1}))
+  ngx.logs = nil
+
+  -- 2. Forcible lock eviction, control counter eviction, and OOM-skipped cleanup log ERR
+  local orig_add = d.add
+  local orig_incr = d.incr
+  d.add = function(sd, k, v, exp)
+    local ok, err = orig_add(sd, k, v, exp)
+    if k == "__ngx_prom__v2_idx_lock" and ok then
+      return true, nil, true
+    end
+    return ok, err, false
+  end
+  d.incr = function(sd, k, v, init)
+    local nv, err = orig_incr(sd, k, v, init)
+    if k == "__ngx_prom__v2_active_series" then
+      return nv, err, true
+    end
+    return nv, err, false
+  end
+  local c_ev = p:counter("ev_log_c", "Evict log", {"k"}, 1)
+  c_ev:inc(1, {"x"})
+  d.add = orig_add
+  d.incr = orig_incr
+  local joined_logs = table.concat(ngx.logs or {}, "\n")
+  luaunit.assertStrContains(joined_logs, "acquiring index lock in shdict caused lru eviction")
+  luaunit.assertStrContains(joined_logs, "updating active_series counter in shdict caused lru eviction")
+  ngx.logs = nil
+
+  sleep(2)
+  d.add = function(sd, k, v, exp)
+    if k == "__ngx_prom__v2_idx_lock" then
+      return false, "no memory", false
+    end
+    return orig_add(sd, k, v, exp)
+  end
+  p.key_index:remove_expired_keys()
+  d.add = orig_add
+  luaunit.assertStrContains(table.concat(ngx.logs or {}, "\n"),
+    "skipping expired series cleanup batch")
+  ngx.logs = nil
+
+  -- 3. Shape change keeps old M<metric> active if remove_metric fails under contention
+  local ds = setmetatable({}, SimpleDict)
+  ngx.shared.shape_dict = ds
+  local ps1 = require("prometheus").init("shape_dict")
+  local hs1 = ps1:histogram("shape_h", "Shape", {"k"}, {1})
+  hs1:observe(0.5, {"v"})
+  ps1._counter:sync()
+
+  local orig_ds_add = ds.add
+  local lock_calls = 0
+  ds.add = function(sd, k, v, exp)
+    if k == "__ngx_prom__v2_idx_lock" then
+      lock_calls = lock_calls + 1
+      if lock_calls >= 3 then
+        return false, "exists", false
+      end
+    end
+    return orig_ds_add(sd, k, v, exp)
+  end
+  local ps2 = require("prometheus").init("shape_dict")
+  ps2:histogram("shape_h", "Shape", {"k"}, {10})
+  ds.add = orig_ds_add
+  ngx.logs = nil
+  -- Old descriptor {1} remains until cleanup succeeds on retry
+  local meta_before = ps2.key_index:get_metric_meta("shape_h")
+  luaunit.assertEquals(meta_before.le_suffixes[1], 'le="1"}')
+  local ps3 = require("prometheus").init("shape_dict")
+  ps3:histogram("shape_h", "Shape", {"k"}, {10})
+  local meta_after = ps3.key_index:get_metric_meta("shape_h")
+  luaunit.assertEquals(meta_after.le_suffixes[1], 'le="10"}')
+
+  -- 4. Schema cleanup after flush_all() uses conditional add() and never overwrites peer lock
+  local dv1 = setmetatable({}, SimpleDict)
+  dv1:set("__ngx_prom__key_count", 1)
+  local orig_flush_all = dv1.flush_all
+  dv1.flush_all = function(sd)
+    orig_flush_all(sd)
+    sd:set("__ngx_prom__v2_idx_lock", 777777, 5)
+  end
+  ngx.shared.v1_race_dict = dv1
+  require("prometheus").init("v1_race_dict")
+  dv1.flush_all = orig_flush_all
+  luaunit.assertEquals(dv1:get("__ngx_prom__v2_idx_lock"), 777777)
+
+  -- 5. get_max_pos() is read-only and never clobbers a newer shared v2_max_pos
+  d:delete("__ngx_prom__v2_max_pos")
+  local mp_cached = p.key_index:get_max_pos()
+  luaunit.assertTrue(mp_cached >= 1)
+  luaunit.assertNil(d:get("__ngx_prom__v2_max_pos"))
 end
 
 os.exit(luaunit.run())
