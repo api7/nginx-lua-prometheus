@@ -198,7 +198,11 @@ local function sync(_, self)
       ok = false
     end
     if value.t then
-      dict:expire(k, value.t)
+      local eok, eerr = dict:expire(k, value.t)
+      if not eok and eerr ~= "not found" then
+        ngx.log(ngx.ERR, "error setting expiration in shdict key: ", k, ", err: ", eerr)
+        ok = false
+      end
     end
   end
   clear_tab(str_incs)
@@ -263,6 +267,7 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp, safe_write)
       local ok, err = ngx.timer.every(sync_interval, sync, self)
       if ok then
         timer_started[shdict_name] = true
+        st.sync_interval = sync_interval
       else
         ngx.log(ngx.ERR, "failed to start counter sync timer: ", err)
       end

@@ -474,7 +474,13 @@ local function resolve_series(self, label_values)
     elseif self.exptime and self.exptime > 0 then
       now = ngx.now()
       local is_gauge = (self.typ == TYPE_GAUGE)
-      local guard = math_max(parent.sync_interval * 2, 1)
+      local eff_sync = parent.sync_interval
+      local c = parent._counter
+      if c and c.state and c.state.sync_interval
+          and c.state.sync_interval > eff_sync then
+        eff_sync = c.state.sync_interval
+      end
+      local guard = math_max(eff_sync * 2, 1)
       if is_gauge or now >= entry.check_at or (now + guard >= entry.lease_until) then
         if self._dict:get(entry.skey) == nil then
           self.lookup[ckey] = nil
@@ -593,6 +599,10 @@ local function resolve_series(self, label_values)
       end
     end
     return nil, store_err
+  end
+
+  if not self.is_error_metric then
+    store:put_metric_meta(self.name, self.typ, self.help, self.le_suffixes, true)
   end
 
   local kp = store.kp

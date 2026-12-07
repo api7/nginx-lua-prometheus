@@ -1,3 +1,8 @@
+-- Integration assertions executed via `GET /test_index` (`integration/nginx.conf`).
+-- Relies on worker-global instances (`index_writer`, `index_reader`,
+-- `index_overflow`, `tiny_64k_prom`, `wm_zero_64k_prom`, `mig_v1_prom`,
+-- `xw_revive_prom`, `xw_del_prom`) initialized in `init_worker_by_lua_block`
+-- in `integration/nginx.conf`.
 local KeyIndex = require("prometheus_keys")
 local d = ngx.shared.index_metrics
 
@@ -160,7 +165,7 @@ if tiny_64k_prom then
          "histogram flood evicted core cold bucket on 64k dict")
 end
 
--- Hot-reload migration from v1 flat shared_dict must clear v1 keys and record v2 cleanly.
+-- Defensive flush_all() cleanup when initialized on a reused v1 flat shared_dict.
 if mig_v1_prom then
   assert(ngx.shared.mig_v1_metrics:get("legacy_v1") == nil,
          "v1 legacy key survived hot-reload migration")

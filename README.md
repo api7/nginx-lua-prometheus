@@ -115,9 +115,11 @@ section of nginx configuration.
     reserved as a safety watermark before rejecting brand-new series
     registrations (`0` disables the watermark check). Defaults to `0.05` (5%,
     with a default floor of `min(64 KiB, 10% of capacity)` and ceiling of
-    8 MiB; explicit positive ratios use `capacity * ratio` directly) so
-    unbounded cardinality spikes cannot LRU-evict existing active series or
-    cold histogram tail buckets.
+    8 MiB; explicit positive ratios use `capacity * ratio` directly). While
+    reusable scan positions exist in the shared free-stack (`F<top>`), the
+    rejection threshold is halved (`0.5x`) so slab pages already partitioned for
+    recycled positions can be reused. This prevents unbounded cardinality spikes
+    from LRU-evicting existing active series or cold histogram tail buckets.
   * `on_full` (string): policy when a new series cannot be registered due to
     dictionary watermark or `max_series_per_metric`. `"drop_new"` (default)
     drops only the new series and increments the error metric; `"overflow"`
@@ -230,7 +232,12 @@ section.
 * `buckets` is an array of numbers defining bucket boundaries. Optional,
   defaults to 20 latency buckets covering a range from 5ms to 10s (in seconds).
 
-Returns a `histogram` object that can later be used to record samples.
+Returns a `histogram` object that can later be used to record samples. During
+exposition (`collect()` / `metric_data()`), observed histogram series emit all
+configured `le` buckets (including leading `0`-count buckets) in cumulative
+prefix-sum form per the Prometheus text exposition format; for high-latency or
+sparse histograms with many buckets, this may increase scrape payload size and
+downstream TSDB series count compared to 1.x.
 
 Example:
 ```nginx
@@ -280,6 +287,10 @@ value can be a string, number, or boolean. This filters the output for this
 call, including labels supplied by `error_metric_labels`, without changing
 stored samples. An invalid filter is logged and counted as an error, and the
 output is left unfiltered.
+
+Locally registered metric families are emitted in registration order; metric
+families registered only by peer instances sharing the same `lua_shared_dict`
+are emitted afterward in first-seen scan-position order.
 
 ### counter:inc()
 
@@ -477,6 +488,20 @@ server {
   }
 }
 ```
+
+## Upgrading from 1.x
+
+In-place hot reload (`nginx -s reload` or binary hot-swap reusing an active
+1.x `lua_shared_dict`) from 1.x to 2.x is **not supported** — upgrade via fresh
+process or container restarts without reusing a populated 1.x shared
+dictionary.
+
+If 2.x is initialized on a reused `lua_shared_dict` that still contains 1.x
+index keys, initialization invokes `flush_all()` as a defensive cleanup. This
+expires **all** entries in that shared dictionary (including any unrelated
+non-Prometheus application keys) and resets existing metrics. Always use a
+dedicated `lua_shared_dict` for Prometheus metrics when other entries must be
+retained.
 
 ## Known issues
 

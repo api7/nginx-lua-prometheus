@@ -9,22 +9,33 @@ of changes.
 - Replace flat string-keyed shared-dict storage and worker-mirrored `KeyIndex`
   with an ID-addressed structured `SeriesStore` and single-bucket discrete
   histograms.
-- Behavior notes:
+- Upgrade & behavior notes:
+  - **No in-place v1 -> v2 hot reload**: Upgrade via fresh process/container
+    restarts without reusing a populated 1.x `lua_shared_dict`. If v2 is
+    initialized on a reused dictionary containing v1 index keys, it invokes
+    `flush_all()`, expiring all entries in that shared dictionary (including any
+    unrelated non-Prometheus application data) and resetting existing metrics;
+    use a dedicated `lua_shared_dict` if other entries must be preserved.
   - Histogram exposition now emits complete `0`-count leading `le` buckets per
-    Prometheus text format specification, keeping buckets monotonically
-    non-decreasing under prefix sums.
+    the Prometheus text format specification, keeping buckets monotonically
+    non-decreasing under prefix sums. For high-latency or sparse histograms,
+    this may increase scrape exposition payload size and downstream TSDB active
+    series count compared to 1.x.
   - Default `lookup_max_size` increased from `1000` to `4096` per generation in
     a two-generation (`hot`/`cold`) worker cache (up to `8192` series/metric).
   - `key_index:list()` returns logical series names instead of internal bucket
     suffixes or raw `shdict` value keys (shared dictionary entries now use a
     compact binary key layout).
-  - Added `watermark_free_ratio` (default `0.05` / 5% reserved headroom; set `0`
-    to disable), `on_full` (`"drop_new"` by default, or `"overflow"`),
-    `max_series_per_metric`, and `on_full_callback` options to protect active
-    series from LRU eviction on cardinality spikes.
-  - `metric_data()` and `collect()` emit metric families in registration order
-    (and series in dense scan-position order) without global lexicographical
-    sorting across metric families.
+  - Added `watermark_free_ratio` (default `0.05` / 5% reserved headroom, with a
+    default floor of `min(64 KiB, 10% of capacity)`, a ceiling of `8 MiB`, and a
+    halved `0.5x` rejection threshold while reusable scan positions exist in the
+    free-stack; set `0` to disable), `on_full` (`"drop_new"` by default, or
+    `"overflow"`), `max_series_per_metric`, and `on_full_callback` options to
+    protect active series from LRU eviction on cardinality spikes.
+  - `metric_data()` and `collect()` emit locally registered metric families in
+    registration order (followed by peer-only metric families in first-seen
+    scan-position order, and series in dense scan-position order) without global
+    lexicographical sorting across metric families.
 
 ## 1.3.0
 

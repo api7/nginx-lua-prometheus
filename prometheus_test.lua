@@ -1567,6 +1567,132 @@ function TestPrometheus:testCrossWorkerRevivalIsolationOverflowUTF8AndLockTimeou
   ngx.update_time = orig_upd
   self.dict:delete("__ngx_prom__v2_idx_lock")
   luaunit.assertTrue(sleeps >= 45 and sleeps <= 55)
+
+  -- 4. Non-yieldable phase (e.g. log_by_lua) bounds lock attempts without spinning 50ms,
+  --    and owner-token guarded release_lock never deletes another holder's lock.
+  self.dict:set("__ngx_prom__v2_idx_lock", 999999, 5)
+  local log_adds, log_sleeps = 0, 0
+  local orig_add = self.dict.add
+  self.dict.add = function(sd, k, v, exp)
+    if k == "__ngx_prom__v2_idx_lock" then
+      log_adds = log_adds + 1
+    end
+    return orig_add(sd, k, v, exp)
+  end
+  ngx.get_phase = function() return "log" end
+  ngx.sleep = function() log_sleeps = log_sleeps + 1 end
+  c1:inc(1, {"non_yield_lock_test"})
+  self.dict.add = orig_add
+  ngx.sleep = orig_sleep
+  ngx.get_phase = orig_phase
+  self.dict:delete("__ngx_prom__v2_idx_lock")
+  luaunit.assertEquals(log_sleeps, 0)
+  luaunit.assertTrue(log_adds >= 3 and log_adds <= 8)
+  w1._counter:sync()
+  luaunit.assertNil(parse_samples(w1)['xw_revive{k="non_yield_lock_test"}'])
+
+  -- Simulate lock stolen by another worker during critical section (stalled >5s TTL):
+  -- Worker A's release_lock must NOT delete Worker B's distinct lock token!
+  local orig_get = self.dict.get
+  local stole_lock = false
+  self.dict.get = function(sd, k)
+    if not stole_lock and k == "__ngx_prom__v2_free_top" then
+      stole_lock = true
+      sd.dict["__ngx_prom__v2_idx_lock"] = {value = 777777, expired = dict_now(sd) + 5}
+    end
+    return orig_get(sd, k)
+  end
+  c1:inc(1, {"owner_token_test"})
+  self.dict.get = orig_get
+  luaunit.assertEquals(self.dict:get("__ngx_prom__v2_idx_lock"), 777777)
+  self.dict:delete("__ngx_prom__v2_idx_lock")
+end
+
+function TestPrometheus:testBatchedExpiryReclaimSharedTimerGuardAndShdictWriteChecks()
+  -- 1. scan_and_reclaim_expired batches lock + bump_del_ver (<= ceil(100/32) = 4 bumps)
+  local t = 5000
+  local d = setmetatable({
+    cap_bytes = 1048576,
+    free_bytes = 1048576,
+    now_fn = function() return t end,
+  }, SimpleDict)
+  ngx.shared.rev_batch_metrics = d
+  local orig_now = ngx.now
+  ngx.now = function() return t end
+
+  local p1 = require("prometheus").init("rev_batch_metrics", {sync_interval = 5})
+  local cb_exp = p1:counter("batch_exp_c", "Batch exp", {"k"}, 1)
+  for i = 1, 100 do
+    cb_exp:inc(1, {"e_" .. i})
+  end
+  p1._counter:sync()
+  t = 5005
+
+  local del_ver_bumps = 0
+  local orig_incr = d.incr
+  d.incr = function(sd, k, v, init)
+    if k == "__ngx_prom__v2_del_ver" then
+      del_ver_bumps = del_ver_bumps + 1
+    end
+    return orig_incr(sd, k, v, init)
+  end
+  p1.key_index:remove_expired_keys()
+  d.incr = orig_incr
+  luaunit.assertEquals(del_ver_bumps, 4)
+  luaunit.assertEquals(p1:stats().active_series, 0)
+
+  -- 2. Effective shared timer interval (p1 sync_interval=5) guards p2 (sync_interval=0.4)
+  local p2 = require("prometheus").init("rev_batch_metrics", {sync_interval = 0.4})
+  local c_short_guard = p2:counter("shared_timer_c", "Shared timer", {"k"}, 3)
+  t = 5010
+  c_short_guard:inc(10, {"s1"}) -- expires at 5013
+  p2._counter:sync()
+  t = 5011.9 -- 5011.9 + 1 < 5013 (old guard=1 would NOT renew!), but eff_sync=5 -> guard=10!
+  c_short_guard:inc(5, {"s1"})
+  t = 5013.5 -- past initial 5013 deadline before 5s timer ran, yet within renewed 5014.9!
+  p2._counter:sync()
+  luaunit.assertEquals(parse_samples(p2)['shared_timer_c{k="s1"}'], 15)
+
+  -- 3. Checked shdict set/expire failure paths (bump_del_ver, next_sid repair, counter expire)
+  local orig_set = d.set
+  local known_before = p1.key_index.known_del_ver
+  d:set("__ngx_prom__v2_del_ver", 1) -- force v <= known_del_ver repair branch
+  d.set = function(sd, k, v, exp)
+    if k == "__ngx_prom__v2_del_ver" then
+      return false, "no memory", false
+    end
+    return orig_set(sd, k, v, exp)
+  end
+  local rerr = p1.key_index:remove_series("shared_timer_c", '{k="s1"}', "evict_err", true)
+  d.set = orig_set
+  luaunit.assertEquals(rerr, "no memory")
+  luaunit.assertEquals(p1.key_index.known_del_ver, known_before)
+
+  d:set("__ngx_prom__v2_next_sid", 0) -- force next_sid <= known_next_sid repair branch
+  d.set = function(sd, k, v, exp)
+    if k == "__ngx_prom__v2_next_sid" then
+      return false, "write failed", false
+    end
+    return orig_set(sd, k, v, exp)
+  end
+  c_short_guard:inc(1, {"fail_sid_repair"})
+  d.set = orig_set
+  p2._counter:sync()
+  luaunit.assertNil(parse_samples(p2)['shared_timer_c{k="fail_sid_repair"}'])
+
+  local orig_expire = d.expire
+  d.expire = function(sd, k, exp)
+    if k == "raw_exp_fail_k" then
+      return nil, "expire failed"
+    end
+    return orig_expire(sd, k, exp)
+  end
+  p2._counter:incr("raw_exp_fail_k", 1, 5)
+  luaunit.assertFalse(p2._counter:sync())
+  d.expire = orig_expire
+
+  ngx.now = orig_now
+  ngx.shared.rev_batch_metrics = self.dict
 end
 
 function TestPrometheus.testWatermarkFlushCooldownOverflowFilterAndKeyIndexDefaults()
