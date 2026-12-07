@@ -1582,15 +1582,30 @@ function TestPrometheus:testCrossWorkerRevivalIsolationOverflowUTF8AndLockTimeou
   end
   ngx.get_phase = function() return "log" end
   ngx.sleep = function() log_sleeps = log_sleeps + 1 end
-  c1:inc(1, {"non_yield_lock_test"})
+  local mut_lbl = {"non_yield_lock_test"}
+  c1:inc(1, mut_lbl)
+  mut_lbl[1] = "mutated_after_log"
   self.dict.add = orig_add
   ngx.sleep = orig_sleep
   ngx.get_phase = orig_phase
-  self.dict:delete("__ngx_prom__v2_idx_lock")
   luaunit.assertEquals(log_sleeps, 0)
-  luaunit.assertTrue(log_adds >= 3 and log_adds <= 8)
+  luaunit.assertEquals(log_adds, 8)
+  -- Peer releases lock before sync -> deferred non_yield_lock_test flushes with 0 loss!
+  self.dict:delete("__ngx_prom__v2_idx_lock")
   w1._counter:sync()
-  luaunit.assertNil(parse_samples(w1)['xw_revive{k="non_yield_lock_test"}'])
+  luaunit.assertEquals(parse_samples(w1)['xw_revive{k="non_yield_lock_test"}'], 1)
+
+  -- If lock remains stuck across sync(), deferred item logs lock timeout and increments errors
+  local err_before_stuck = parse_samples(w1)["nginx_metric_errors_total"] or 0
+  self.dict:set("__ngx_prom__v2_idx_lock", 999999, 5)
+  ngx.get_phase = function() return "log" end
+  c1:inc(1, {"stuck_lock_test"})
+  ngx.get_phase = orig_phase
+  w1._counter:sync()
+  self.dict:delete("__ngx_prom__v2_idx_lock")
+  local post_lock_samples = parse_samples(w1)
+  luaunit.assertNil(post_lock_samples['xw_revive{k="stuck_lock_test"}'])
+  luaunit.assertEquals(post_lock_samples["nginx_metric_errors_total"], err_before_stuck + 1)
 
   -- Simulate lock stolen by another worker during critical section (stalled >5s TTL):
   -- Worker A's release_lock must NOT delete Worker B's distinct lock token!
@@ -2412,9 +2427,17 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   luaunit.assertNil(p:histogram("bad_map_b", "Bad map", nil, {foo = 1}))
   ngx.logs = nil
 
-  -- 2. Forcible lock eviction, control counter eviction, and OOM-skipped cleanup log ERR
+  -- 2. Forcible lock eviction alone increments error metric & fires on_full_callback;
+  --    control counter eviction and OOM-skipped cleanup also log ERR
+  local lock_ev_cbs = 0
+  p.key_index.on_full_callback = function()
+    lock_ev_cbs = lock_ev_cbs + 1
+  end
+  local err_before_ev = parse_samples(p)["nginx_metric_errors_total"] or 0
   local orig_add = d.add
   local orig_incr = d.incr
+  local c_ev = p:counter("ev_log_c", "Evict log", {"k"}, 1)
+  ngx.logs = nil
   d.add = function(sd, k, v, exp)
     local ok, err = orig_add(sd, k, v, exp)
     if k == "__ngx_prom__v2_idx_lock" and ok then
@@ -2422,6 +2445,17 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
     end
     return ok, err, false
   end
+  c_ev:inc(1, {"lock_only_ev"})
+  d.add = orig_add
+  p.key_index.on_full_callback = nil
+  p._counter:sync()
+  luaunit.assertEquals(lock_ev_cbs, 1)
+  luaunit.assertEquals(
+    parse_samples(p)["nginx_metric_errors_total"], err_before_ev + 1)
+  luaunit.assertStrContains(table.concat(ngx.logs or {}, "\n"),
+    "acquiring index lock in shdict caused lru eviction")
+  ngx.logs = nil
+
   d.incr = function(sd, k, v, init)
     local nv, err = orig_incr(sd, k, v, init)
     if k == "__ngx_prom__v2_active_series" then
@@ -2429,12 +2463,9 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
     end
     return nv, err, false
   end
-  local c_ev = p:counter("ev_log_c", "Evict log", {"k"}, 1)
   c_ev:inc(1, {"x"})
-  d.add = orig_add
   d.incr = orig_incr
   local joined_logs = table.concat(ngx.logs or {}, "\n")
-  luaunit.assertStrContains(joined_logs, "acquiring index lock in shdict caused lru eviction")
   luaunit.assertStrContains(joined_logs, "updating active_series counter in shdict caused lru eviction")
   ngx.logs = nil
 
@@ -2592,11 +2623,29 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
     return orig_di_add(sd, k, v, exp)
   end
   ngx.logs = nil
-  local pi = require("prometheus").init("init_wait_dict")
+  local pi = require("prometheus").init("init_wait_dict", {on_full = "overflow"})
   di.add = orig_di_add
   luaunit.assertTrue(init_lock_tries > 20)
   luaunit.assertEquals(#(ngx.logs or {}), 0)
   luaunit.assertEquals(di:get("nginx_metric_errors_total"), 0)
+
+  -- Default acquire_lock(self) without timeout_sec in init_worker (e.g. ensure_overflow_entry)
+  -- also waits > 8 contended tries when ngx.update_time is available
+  local ov_lock_tries = 0
+  di.add = function(sd, k, v, exp)
+    if k == "__ngx_prom__v2_idx_lock" then
+      ov_lock_tries = ov_lock_tries + 1
+      if ov_lock_tries <= 12 then
+        return false, "exists", false
+      end
+    end
+    return orig_di_add(sd, k, v, exp)
+  end
+  local ci_ov = pi:counter("init_ov_c", "Init ov", {"k"})
+  di.add = orig_di_add
+  luaunit.assertTrue(ov_lock_tries > 12)
+  luaunit.assertNotNil(ci_ov._overflow_entry)
+  luaunit.assertEquals(#(ngx.logs or {}), 0)
 
   -- In log phase, lock acquisition strictly stops at 8 attempts even with ngx.update_time set
   local ci = pi:counter("log_lock_c", "Log lock", {"k"})
@@ -2643,12 +2692,39 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
 
   cp:inc(1, {"rev_ev"})
   pp._counter:sync()
+  local rev_err_before = parse_samples(pp)["nginx_metric_errors_total"] or 0
   t_cur = 5030 -- expire rev_ev
+  local rev_cbs = 0
+  pp.key_index.on_full_callback = function()
+    rev_cbs = rev_cbs + 1
+  end
   dp.forcible_keys = {["__ngx_prom__v2_next_sid"] = true}
   cp:inc(2, {"rev_ev"})
   dp.forcible_keys = nil
+  pp.key_index.on_full_callback = nil
+  pp._counter:sync()
+  luaunit.assertEquals(rev_cbs, 1)
+  luaunit.assertEquals(
+    parse_samples(pp)["nginx_metric_errors_total"], rev_err_before + 1)
+  luaunit.assertEquals(parse_samples(pp)['pub_c{k="rev_ev"}'], 2)
   luaunit.assertStrContains(table.concat(ngx.logs or {}, "\n"),
     "updating next_sid in shdict caused lru eviction")
+  ngx.logs = nil
+
+  -- Missing/stale F<top> entry while below watermark must NOT fall through to max_pos growth
+  local dw2 = setmetatable({cap_bytes = 1048576, free_bytes = 1048576}, SimpleDict)
+  ngx.shared.stale_ft_dict = dw2
+  local pw2 = require("prometheus").init("stale_ft_dict", {watermark_free_ratio = 0.1})
+  local cw2 = pw2:counter("stale_ft_c", "Stale ft", {"k"})
+  cw2:inc(1, {"first"})
+  pw2._counter:sync()
+  local mp_before = pw2:stats().max_pos
+  dw2:set("__ngx_prom__v2_free_top", 1) -- F<1> is missing (evicted)
+  dw2.free_bytes = 100 -- below 10% watermark
+  cw2:inc(1, {"second_blocked"})
+  pw2._counter:sync()
+  luaunit.assertEquals(pw2:stats().max_pos, mp_before)
+  luaunit.assertNil(parse_samples(pw2)['stale_ft_c{k="second_blocked"}'])
   ngx.logs = nil
 
   luaunit.assertNil(pp.key_index:add('widen_h{k="a"}', "eviction"))

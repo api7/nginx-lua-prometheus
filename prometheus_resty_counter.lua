@@ -91,6 +91,8 @@ local function safe_incr_slot(dict, key, step, safe_write)
   return nil, aerr, false
 end
 
+_M.safe_incr_slot = safe_incr_slot
+
 local function sync(_, self)
   local dict = self.dict
   local st = self.state
@@ -98,6 +100,12 @@ local function sync(_, self)
   local safe_write = st.safe_write
   local ok = true
   local err, forcible
+
+  if st.presync_hooks then
+    for owner, fn in pairs(st.presync_hooks) do
+      fn(owner)
+    end
+  end
 
   -- Keep shared control counters warm in the shdict LRU queue
   local cp = st.ctl_prefix
@@ -236,6 +244,7 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp, safe_write)
       sid_bytes_cache = {},
       sid_cache_count = 0,
       error_metrics = {},
+      presync_hooks = setmetatable({}, { __mode = "k" }),
     }
     state_by_dict[shdict_name] = st
     timer_started[shdict_name] = nil
@@ -279,6 +288,13 @@ end
 
 function _M:sync()
   return sync(false, self)
+end
+
+function _M:set_presync_hook(owner, fn)
+  if not self.state.presync_hooks then
+    self.state.presync_hooks = setmetatable({}, { __mode = "k" })
+  end
+  self.state.presync_hooks[owner] = fn
 end
 
 function _M:incr_slot(sid, slot, step, sid_bytes)

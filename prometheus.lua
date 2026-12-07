@@ -40,7 +40,6 @@ local math_floor = math.floor
 local math_huge = math.huge
 local math_max = math.max
 local math_min = math.min
-local get_phase = ngx.get_phase
 local ngx_sleep = ngx.sleep
 
 local YIELD_ITERATIONS = 200
@@ -407,14 +406,30 @@ local function is_capacity_error(err)
         and string_find(err, ERR_MSG_LRU_EVICTION, 1, true) == 1)
 end
 
--- Resolves (metric, label_values) -> worker-cached series handle:
---   entry = { sid, sid_bytes, vkey0, skey, check_at, lease_until, is_overflow }
-local function resolve_series(self, label_values)
-  local ckey, err = build_worker_cache_key(self, label_values)
-  if err then
-    return nil, err
-  end
+local ERR_LOCK_TIMEOUT = "Failed to acquire series index lock: lock timeout"
 
+local function cache_put_hot(self, ckey, entry)
+  if self.lookup_size >= self.lookup_max_size then
+    self.lookup_cold = self.lookup
+    self.lookup = {}
+    self.lookup_size = 0
+  end
+  self.lookup[ckey] = entry
+  self.lookup_size = self.lookup_size + 1
+end
+
+local function can_defer_on_lock_timeout(err)
+  if err ~= ERR_LOCK_TIMEOUT then
+    return false
+  end
+  local phase = ngx.get_phase and ngx.get_phase() or nil
+  return phase ~= nil and not can_yield_phases[phase]
+    and phase ~= "init_worker" and phase ~= "init"
+end
+
+-- Resolves (metric, ckey, label_suffix or label_values) -> worker-cached series handle:
+--   entry = { sid, sid_bytes, vkey0, skey, check_at, lease_until, is_overflow }
+local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
   local parent = self.parent
   local store = self._store
   local dver = self._dict:get(store.del_ver_key) or 0
@@ -443,17 +458,12 @@ local function resolve_series(self, label_values)
   if not entry then
     entry = self.lookup_cold[ckey]
     if entry then
-      if self.lookup_size >= self.lookup_max_size then
-        self.lookup_cold = self.lookup
-        self.lookup = {}
-        self.lookup_size = 0
-      end
-      self.lookup[ckey] = entry
-      self.lookup_size = self.lookup_size + 1
+      cache_put_hot(self, ckey, entry)
     end
   end
 
   local now
+  local cached_warn_err
   if entry then
     if entry.is_overflow then
       local ov_err
@@ -535,6 +545,16 @@ local function resolve_series(self, label_values)
                 self.lookup_size = 1
               end
               entry.lease_until = now + self.exptime
+              if lerr then
+                if is_capacity_error(lerr) then
+                  cached_warn_err = ERR_MSG_LRU_EVICTION
+                  if store.on_full_callback then
+                    pcall(store.on_full_callback, ERR_MSG_LRU_EVICTION)
+                  end
+                else
+                  cached_warn_err = lerr
+                end
+              end
             end
           end
           if entry then
@@ -556,11 +576,11 @@ local function resolve_series(self, label_values)
       end
     end
     if entry then
-      return entry, nil
+      return entry, cached_warn_err
     end
   end
 
-  local label_suffix = format_label_suffix(self.label_names, label_values)
+  local label_suffix = pre_label_suffix or format_label_suffix(self.label_names, label_values)
   if parent.on_full == "overflow" and self.label_count > 0
       and label_suffix == self._overflow_suffix then
     local ov_err
@@ -568,13 +588,7 @@ local function resolve_series(self, label_values)
       ov_err = ensure_overflow_entry(parent, self)
     end
     if self._overflow_entry then
-      if self.lookup_size >= self.lookup_max_size then
-        self.lookup_cold = self.lookup
-        self.lookup = {}
-        self.lookup_size = 0
-      end
-      self.lookup[ckey] = self._overflow_entry
-      self.lookup_size = self.lookup_size + 1
+      cache_put_hot(self, ckey, self._overflow_entry)
       return self._overflow_entry, nil
     end
     return nil, ov_err or ERR_MSG_LRU_EVICTION
@@ -606,7 +620,7 @@ local function resolve_series(self, label_values)
         return self._overflow_entry, nil
       end
     end
-    return nil, store_err
+    return nil, store_err, ckey, label_suffix
   end
 
   if not self.is_error_metric and self._meta_synced ~= false then
@@ -626,18 +640,89 @@ local function resolve_series(self, label_values)
     is_overflow = false,
   }
 
-  if self.lookup_size >= self.lookup_max_size then
-    self.lookup_cold = self.lookup
-    self.lookup = {}
-    self.lookup_size = 0
-  end
-  self.lookup[ckey] = entry
-  self.lookup_size = self.lookup_size + 1
+  cache_put_hot(self, ckey, entry)
 
   if store_err then
     return entry, store_err
   end
   return entry, nil
+end
+
+local function resolve_series(self, label_values)
+  local ckey, err = build_worker_cache_key(self, label_values)
+  if err then
+    return nil, err
+  end
+  return resolve_series_by_key(self, ckey, nil, label_values)
+end
+
+local function defer_series_slots(self, ckey, label_suffix, slot0_delta,
+                                  extra_slot, extra_delta)
+  local parent = self.parent
+  local map = parent._deferred
+  if not map then
+    map = {}
+    parent._deferred = map
+  end
+  local dkey = self.name .. "\0" .. ckey
+  local item = map[dkey]
+  if not item then
+    if parent._deferred_count >= self.lookup_max_size then
+      return false
+    end
+    local exp_at = 0
+    if self.exptime and self.exptime > 0 then
+      exp_at = ngx.now() + self.exptime
+    end
+    item = {
+      metric = self,
+      ckey = ckey,
+      label_suffix = label_suffix,
+      expire_at = exp_at,
+      slots = {},
+    }
+    map[dkey] = item
+    parent._deferred_count = parent._deferred_count + 1
+  elseif self.exptime and self.exptime > 0 then
+    item.expire_at = ngx.now() + self.exptime
+  end
+  local slots = item.slots
+  slots[0] = (slots[0] or 0) + slot0_delta
+  if extra_slot then
+    slots[extra_slot] = (slots[extra_slot] or 0) + extra_delta
+  end
+  return true
+end
+
+local function flush_deferred_series(parent)
+  if parent._deferred_count == 0 or not parent._deferred then
+    return
+  end
+  local map = parent._deferred
+  parent._deferred = nil
+  parent._deferred_count = 0
+  local c = parent._counter
+  if not c then
+    return
+  end
+  local now = ngx.now()
+  for _, item in pairs(map) do
+    if item.expire_at <= 0 or now < item.expire_at then
+      local m = item.metric
+      local entry, err = resolve_series_by_key(m, item.ckey, item.label_suffix, nil)
+      if err then
+        m._log_error(err)
+      end
+      if entry then
+        if not entry.is_overflow and m.exptime and m.exptime > 0 then
+          c:touch_lease(entry.sid, m.exptime, entry.sid_bytes)
+        end
+        for slot, step in pairs(item.slots) do
+          c:incr_slot(entry.sid, slot, step, entry.sid_bytes)
+        end
+      end
+    end
+  end
 end
 
 local function resolve_live_gauge_entry(self, label_values)
@@ -683,24 +768,8 @@ local function inc_gauge(self, value, label_values)
   end
 
   local dict = self._dict
-  local _, ierr, forcible
-  if dict.safe_add then
-    local nv
-    nv, ierr, forcible = dict:incr(entry.vkey0, num)
-    if not nv and ierr == "not found" then
-      local aok, aerr, af = dict:safe_add(entry.vkey0, num)
-      if aok then
-        ierr = nil
-        forcible = af
-      elseif aerr == "exists" then
-        _, ierr, forcible = dict:incr(entry.vkey0, num)
-      else
-        ierr = aerr
-      end
-    end
-  else
-    _, ierr, forcible = dict:incr(entry.vkey0, num, 0)
-  end
+  local _, ierr, forcible = resty_counter_lib.safe_incr_slot(
+    dict, entry.vkey0, num, dict.safe_add ~= nil)
   if dict:get(entry.skey) == nil then
     dict:delete(entry.vkey0)
   elseif ierr or forcible then
@@ -769,8 +838,13 @@ local function inc_counter(self, value, label_values)
     return
   end
 
-  local entry, err = resolve_series(self, label_values)
+  local entry, err, ckey, label_suffix = resolve_series(self, label_values)
   if err then
+    if not entry and ckey and can_defer_on_lock_timeout(err) then
+      if defer_series_slots(self, ckey, label_suffix, num) then
+        return
+      end
+    end
     self._log_error(err)
     if not entry then
       return
@@ -806,18 +880,6 @@ local function observe_histogram(self, value, label_values)
     self._counter = c
   end
 
-  local entry, err = resolve_series(self, label_values)
-  if err then
-    self._log_error(err)
-    if not entry then
-      return
-    end
-  end
-
-  if not entry.is_overflow and self.exptime and self.exptime > 0 then
-    c:touch_lease(entry.sid, self.exptime, entry.sid_bytes)
-  end
-
   local buckets = self.buckets
   local lo, hi = 1, self.bucket_count
   while lo <= hi do
@@ -827,6 +889,23 @@ local function observe_histogram(self, value, label_values)
     else
       lo = mid + 1
     end
+  end
+
+  local entry, err, ckey, label_suffix = resolve_series(self, label_values)
+  if err then
+    if not entry and ckey and can_defer_on_lock_timeout(err) then
+      if defer_series_slots(self, ckey, label_suffix, num, lo, 1) then
+        return
+      end
+    end
+    self._log_error(err)
+    if not entry then
+      return
+    end
+  end
+
+  if not entry.is_overflow and self.exptime and self.exptime > 0 then
+    c:touch_lease(entry.sid, self.exptime, entry.sid_bytes)
   end
 
   local sid = entry.sid
@@ -889,7 +968,7 @@ local function reset_metric(self)
     return
   end
 
-  local rerr = self._store:remove_metric(self.name)
+  local rerr = self._store:remove_metric(self.name, nil, nil, ERR_MSG_LRU_EVICTION)
   if rerr then
     self._log_error(rerr)
   end
@@ -1136,6 +1215,8 @@ function Prometheus.init(dict_name, options_or_prefix)
   self.registry = {}
   self.metric_order = {}
   self.peer_meta_cache = {}
+  self._deferred = nil
+  self._deferred_count = 0
   self.key_index = series_store_lib.new(
     self.dict, KEY_INDEX_PREFIX,
     self.remove_expired_keys_interval, self.auto_flush_expired,
@@ -1180,6 +1261,7 @@ function Prometheus:init_worker(sync_interval)
     error(err, 2)
   end
   self._counter = counter_instance
+  counter_instance:set_presync_hook(self, flush_deferred_series)
   self.key_index:start_timer()
 end
 
@@ -1207,7 +1289,7 @@ local yield
 do
   local counter = 0
   yield = function()
-    if not can_yield_phases[get_phase()] then
+    if not can_yield_phases[ngx.get_phase()] then
       return
     end
     counter = counter + 1
@@ -1331,42 +1413,43 @@ local function emit_metric_family(self, m, series_list, output, out_n)
       end
 
       if cum > 0 then
-        if not header_emitted then
-          if m.help then
+        local lsuf = item.lsuf
+        local sum_val, serr = dict:get(vprefix .. SLOT_BYTES[0])
+        if dict:get(kp .. "S" .. item.sid_bytes) ~= nil then
+          if sum_val == nil and type(serr) == "string" then
+            self:log_error("Error getting '", m.name .. "_sum" .. lsuf, "': ", serr)
+          end
+          if not header_emitted then
+            if m.help then
+              out_n = out_n + 1
+              output[out_n] = "# HELP " .. full_mname .. " " .. m.help .. "\n"
+            end
             out_n = out_n + 1
-            output[out_n] = "# HELP " .. full_mname .. " " .. m.help .. "\n"
+            output[out_n] = "# TYPE " .. full_mname .. " histogram\n"
+            header_emitted = true
+          end
+
+          local bpref
+          if lsuf == "" or lsuf == "{}" then
+            bpref = full_mname .. "_bucket{"
+          else
+            bpref = full_mname .. "_bucket" .. string_sub(lsuf, 1, -2) .. ","
+          end
+
+          for b = 1, b_count do
+            out_n = out_n + 1
+            output[out_n] = bpref .. le_suffixes[b] .. " "
+                            .. tostring(cum_scratch[b]) .. "\n"
           end
           out_n = out_n + 1
-          output[out_n] = "# TYPE " .. full_mname .. " histogram\n"
-          header_emitted = true
-        end
-
-        local lsuf = item.lsuf
-        local bpref
-        if lsuf == "" or lsuf == "{}" then
-          bpref = full_mname .. "_bucket{"
-        else
-          bpref = full_mname .. "_bucket" .. string_sub(lsuf, 1, -2) .. ","
-        end
-
-        for b = 1, b_count do
+          output[out_n] = bpref .. 'le="+Inf"} ' .. tostring(cum) .. "\n"
           out_n = out_n + 1
-          output[out_n] = bpref .. le_suffixes[b] .. " "
-                          .. tostring(cum_scratch[b]) .. "\n"
+          output[out_n] = full_mname .. "_count" .. lsuf .. " "
+                          .. tostring(cum) .. "\n"
+          out_n = out_n + 1
+          output[out_n] = full_mname .. "_sum" .. lsuf .. " "
+                          .. tostring(sum_val or 0) .. "\n"
         end
-        out_n = out_n + 1
-        output[out_n] = bpref .. 'le="+Inf"} ' .. tostring(cum) .. "\n"
-
-        local sum_val, serr = dict:get(vprefix .. SLOT_BYTES[0])
-        if sum_val == nil and type(serr) == "string" then
-          self:log_error("Error getting '", m.name .. "_sum" .. lsuf, "': ", serr)
-        end
-        out_n = out_n + 1
-        output[out_n] = full_mname .. "_count" .. lsuf .. " "
-                        .. tostring(cum) .. "\n"
-        out_n = out_n + 1
-        output[out_n] = full_mname .. "_sum" .. lsuf .. " "
-                        .. tostring(sum_val or 0) .. "\n"
       end
     end
   else
@@ -1376,20 +1459,22 @@ local function emit_metric_family(self, m, series_list, output, out_n)
       local item = series_list[i]
       local val, gerr = dict:get(kp .. "V" .. item.sid_bytes .. SLOT_BYTES[0])
       if val ~= nil then
-        if not header_emitted then
-          if m.help then
-            out_n = out_n + 1
-            output[out_n] = "# HELP " .. full_mname .. " " .. m.help .. "\n"
+        if dict:get(kp .. "S" .. item.sid_bytes) ~= nil then
+          if not header_emitted then
+            if m.help then
+              out_n = out_n + 1
+              output[out_n] = "# HELP " .. full_mname .. " " .. m.help .. "\n"
+            end
+            if typ_str then
+              out_n = out_n + 1
+              output[out_n] = "# TYPE " .. full_mname .. " " .. typ_str .. "\n"
+            end
+            header_emitted = true
           end
-          if typ_str then
-            out_n = out_n + 1
-            output[out_n] = "# TYPE " .. full_mname .. " " .. typ_str .. "\n"
-          end
-          header_emitted = true
-        end
 
-        out_n = out_n + 1
-        output[out_n] = full_mname .. item.lsuf .. " " .. tostring(val) .. "\n"
+          out_n = out_n + 1
+          output[out_n] = full_mname .. item.lsuf .. " " .. tostring(val) .. "\n"
+        end
       elseif type(gerr) == "string" then
         self:log_error("Error getting '", m.name .. item.lsuf, "': ", gerr)
       end

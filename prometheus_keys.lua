@@ -133,6 +133,16 @@ local function start_remove_expired_keys_timer(self, interval)
   end
 end
 
+local DEFAULT_FULL_ERR = "lru eviction"
+
+local function report_eviction(self, err_msg, suffix)
+  local msg = (err_msg or DEFAULT_FULL_ERR) .. (suffix or "")
+  if self.on_full_callback then
+    pcall(self.on_full_callback, msg)
+  end
+  return msg
+end
+
 local function log_ctl_write(op_desc, ok, err, forcible)
   if not ok then
     ngx.log(ngx.ERR, "error updating " .. op_desc .. " in shdict: " .. tostring(err))
@@ -145,24 +155,33 @@ local function acquire_lock(self, timeout_sec)
   local dict = self.dict
   local lock_key = self.lock_key
   local token = next_lock_token()
+
+  local function try_lock()
+    local ok, err, forcible = dict:add(lock_key, token, 5)
+    if ok then
+      if forcible then
+        ngx.log(ngx.ERR, "acquiring index lock in shdict caused lru eviction")
+      end
+      self._lock_token = token
+      return token, nil, forcible == true
+    end
+    return nil, err, false
+  end
+
   local phase = ngx.get_phase and ngx.get_phase() or nil
   local can_yield = phase and can_yield_phases[phase]
   if not can_yield then
     local is_init = (phase == "init_worker" or phase == "init")
-    if is_init and timeout_sec and ngx.update_time and ngx.now then
+    if is_init and ngx.update_time and ngx.now then
       ngx.update_time()
-      local deadline = ngx.now() + timeout_sec
+      local deadline = ngx.now() + (timeout_sec or 0.05)
       for i = 1, 200000 do
-        local ok, err, forcible = dict:add(lock_key, token, 5)
-        if ok then
-          if forcible then
-            ngx.log(ngx.ERR, "acquiring index lock in shdict caused lru eviction")
-          end
-          self._lock_token = token
-          return token
+        local tok, err, f = try_lock()
+        if tok then
+          return tok, nil, f
         end
         if err ~= "exists" then
-          return nil, err
+          return nil, err, false
         end
         if i % 64 == 0 then
           ngx.update_time()
@@ -171,39 +190,31 @@ local function acquire_lock(self, timeout_sec)
           end
         end
       end
-      return nil, "lock timeout"
+      return nil, "lock timeout", false
     end
 
     for _ = 1, NON_YIELD_LOCK_ATTEMPTS do
-      local ok, err, forcible = dict:add(lock_key, token, 5)
-      if ok then
-        if forcible then
-          ngx.log(ngx.ERR, "acquiring index lock in shdict caused lru eviction")
-        end
-        self._lock_token = token
-        return token
+      local tok, err, f = try_lock()
+      if tok then
+        return tok, nil, f
       end
       if err ~= "exists" then
-        return nil, err
+        return nil, err, false
       end
     end
-    return nil, "lock timeout"
+    return nil, "lock timeout", false
   end
 
   local wait_s = timeout_sec or 0.05
   local deadline = ngx.now and (ngx.now() + wait_s) or nil
   local max_iters = 200000
   for i = 1, max_iters do
-    local ok, err, forcible = dict:add(lock_key, token, 5)
-    if ok then
-      if forcible then
-        ngx.log(ngx.ERR, "acquiring index lock in shdict caused lru eviction")
-      end
-      self._lock_token = token
-      return token
+    local tok, err, f = try_lock()
+    if tok then
+      return tok, nil, f
     end
     if err ~= "exists" then
-      return nil, err
+      return nil, err, false
     end
     if i % 64 == 0 then
       ngx.sleep(0.001)
@@ -212,7 +223,7 @@ local function acquire_lock(self, timeout_sec)
       end
     end
   end
-  return nil, "lock timeout"
+  return nil, "lock timeout", false
 end
 
 local function release_lock(self, token)
@@ -528,8 +539,19 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
       ngx.log(ngx.ERR, "failed to acquire lock for v2 schema init: ", tostring(lerr))
     end
   end
-  if shared_dict.safe_add and shared_dict:get(self.reclaim_cursor_key) == nil then
-    shared_dict:safe_add(self.reclaim_cursor_key, 0)
+  if shared_dict.safe_add then
+    local ctl_zero_keys = {
+      self.reclaim_cursor_key,
+      self.del_ver_key,
+      self.free_top_key,
+      self.active_cnt_key,
+    }
+    for i = 1, #ctl_zero_keys do
+      local ck = ctl_zero_keys[i]
+      if shared_dict:get(ck) == nil then
+        shared_dict:safe_add(ck, 0)
+      end
+    end
   end
 
   local interval = remove_expired_keys_interval or DEFAULT_REMOVE_EXPIRED_KEYS_INTERVAL
@@ -791,10 +813,12 @@ local function ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
       return false, err_s or "lru eviction", false, nil, nil
     end
     dict:delete(lkey)
-    bump_del_ver(self)
+    local _, verr, f_dv = bump_del_ver(self)
     if f_s then
       log_ctl_write("series record", true, nil, true)
-      return false, "lru eviction", false, nil, nil
+    end
+    if f_s or f_dv or verr then
+      return true, verr or "lru eviction", false, sid, sid_bytes
     end
     return true, nil, false, sid, sid_bytes
   end
@@ -813,13 +837,16 @@ function SeriesStore:ensure_no_expiry(sid, sid_bytes, max_slot)
       and (string_byte(sval, 7) or 0) >= (max_slot or 0) then
     return true, nil, false, sid, sid_bytes
   end
-  local locked, lock_err = acquire_lock(self)
+  local locked, lock_err, f_lock = acquire_lock(self)
   if not locked then
     return false, "Failed to acquire series index lock: " .. tostring(lock_err),
       false, nil, nil
   end
   local ok, err, rev, nsid, nsb = ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
   release_lock(self, locked)
+  if ok and not err and f_lock then
+    err = "lru eviction"
+  end
   return ok, err, rev, nsid, nsb
 end
 
@@ -839,15 +866,14 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
   local new_max_slot = math_max(max_slot or 0, rec_max_slot or 0)
   if not has_exp then
     local ok_l0, err_l0, f_l0 = set_fn(dict, kp .. "L" .. sid_bytes, 1, exptime)
-    if f_l0 or not ok_l0 then
-      if ok_l0 then
-        dict:delete(kp .. "L" .. sid_bytes)
-      end
+    if not ok_l0 then
       return false, err_l0 or "lru eviction", false, nil, nil
     end
+    local f_he = false
     if dict:get(self.has_exp_key) ~= true then
-      local ok_he, err_he, f_he = set_fn(dict, self.has_exp_key, true)
-      if f_he or not ok_he then
+      local ok_he, err_he
+      ok_he, err_he, f_he = set_fn(dict, self.has_exp_key, true)
+      if not ok_he then
         dict:delete(kp .. "L" .. sid_bytes)
         return false, err_he or "lru eviction", false, nil, nil
       end
@@ -856,14 +882,17 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
     local up_sval = pack_srecord(
       encode_u48(pos), new_max_slot, true, metric_name, label_suffix)
     local ok_s0, err_s0, f_s0 = set_fn(dict, kp .. "S" .. sid_bytes, up_sval)
-    if f_s0 or not ok_s0 then
-      if ok_s0 then
-        set_fn(dict, kp .. "S" .. sid_bytes, sval)
-      end
+    if not ok_s0 then
       dict:delete(kp .. "L" .. sid_bytes)
       return false, err_s0 or "lru eviction", false, nil, nil
     end
-    bump_del_ver(self)
+    local _, verr0, f_dv0 = bump_del_ver(self)
+    if f_l0 or f_he or f_s0 then
+      log_ctl_write("series lease upgrade", true, nil, true)
+    end
+    if f_l0 or f_he or f_s0 or f_dv0 or verr0 then
+      return true, verr0 or "lru eviction", false, sid, sid_bytes
+    end
     return true, nil, false, sid, sid_bytes
   end
 
@@ -880,6 +909,7 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
         end
         if f_w then
           log_ctl_write("series record", true, nil, true)
+          return true, "lru eviction", false, sid, sid_bytes
         end
       end
       return true, nil, false, sid, sid_bytes
@@ -919,68 +949,62 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
     local new_sval = pack_srecord(pos_bytes, new_max_slot, true, metric_name, label_suffix)
     local do_prealloc = (prealloc_slot0 == true)
     local vkey0 = kp .. "V" .. new_sid_bytes .. SLOT_BYTES[0]
+    local f_any = f_sid == true
 
     if do_prealloc then
       local ok_v, err_v, f_v = set_fn(dict, vkey0, 0)
-      if f_v or not ok_v then
-        if ok_v then
-          dict:delete(vkey0)
-        end
-        return nil, nil, err_v or "lru eviction", (err_v == "no memory"), f_sid or f_v
+      f_any = f_any or (f_v == true)
+      if not ok_v then
+        return nil, nil, err_v or "lru eviction", (err_v == "no memory"), f_any
       end
     end
 
     local ok_l, err_l, f_l = set_fn(dict, kp .. "L" .. new_sid_bytes, 1, exptime)
-    if f_l or not ok_l then
+    f_any = f_any or (f_l == true)
+    if not ok_l then
       if do_prealloc then
         dict:delete(vkey0)
       end
-      if ok_l then
-        dict:delete(kp .. "L" .. new_sid_bytes)
-      end
-      return nil, nil, err_l or "lru eviction", (err_l == "no memory"), f_sid or f_l
+      return nil, nil, err_l or "lru eviction", (err_l == "no memory"), f_any
     end
 
     local ok_s, err_s, f_s = set_fn(dict, kp .. "S" .. new_sid_bytes, new_sval)
-    if f_s or not ok_s then
+    f_any = f_any or (f_s == true)
+    if not ok_s then
       if do_prealloc then
         dict:delete(vkey0)
       end
-      if ok_s then
-        dict:delete(kp .. "S" .. new_sid_bytes)
-      end
       dict:delete(kp .. "L" .. new_sid_bytes)
-      return nil, nil, err_s or "lru eviction", (err_s == "no memory"), f_sid or f_s
+      return nil, nil, err_s or "lru eviction", (err_s == "no memory"), f_any
     end
 
     local ok_p, err_p, f_p = set_fn(dict, pkey, new_sid)
-    if f_p or not ok_p then
-      if ok_p then
-        set_fn(dict, pkey, sid)
-      end
+    f_any = f_any or (f_p == true)
+    if not ok_p then
       if do_prealloc then
         dict:delete(vkey0)
       end
       dict:delete(kp .. "S" .. new_sid_bytes)
       dict:delete(kp .. "L" .. new_sid_bytes)
-      return nil, nil, err_p or "lru eviction", (err_p == "no memory"), f_sid or f_p
+      return nil, nil, err_p or "lru eviction", (err_p == "no memory"), f_any
     end
 
     local ok_d, err_d, f_d = set_fn(dict, dkey, new_sid)
-    if f_d or not ok_d then
-      if ok_d then
-        set_fn(dict, dkey, sid)
-      end
+    f_any = f_any or (f_d == true)
+    if not ok_d then
       set_fn(dict, pkey, sid)
       if do_prealloc then
         dict:delete(vkey0)
       end
       dict:delete(kp .. "S" .. new_sid_bytes)
       dict:delete(kp .. "L" .. new_sid_bytes)
-      return nil, nil, err_d or "lru eviction", (err_d == "no memory"), f_sid or f_d
+      return nil, nil, err_d or "lru eviction", (err_d == "no memory"), f_any
     end
 
-    return new_sid, new_sid_bytes, nil, false, f_sid
+    if f_any and not f_sid then
+      log_ctl_write("revived series", true, nil, true)
+    end
+    return new_sid, new_sid_bytes, nil, false, f_any
   end
 
   local new_sid, new_sid_bytes, rev_err, is_oom, rev_f = attempt_revive()
@@ -1050,7 +1074,7 @@ function SeriesStore:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot,
     return false, "reclaimed", false, nil, nil
   end
 
-  local locked, lock_err = acquire_lock(self)
+  local locked, lock_err, f_lock = acquire_lock(self)
   if not locked then
     return false, "Failed to acquire series index lock: " .. tostring(lock_err),
       false, nil, nil
@@ -1058,6 +1082,9 @@ function SeriesStore:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot,
   local ok, err, revived, nsid, nsb =
     renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_slot, prealloc_slot0)
   release_lock(self, locked)
+  if ok and not err and f_lock then
+    err = "lru eviction"
+  end
   return ok, err, revived, nsid, nsb
 end
 
@@ -1082,6 +1109,7 @@ function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
   end
   local sid_bytes = encode_u48(sid)
   local revived = false
+  local warn_err = nil
   if exptime and exptime > 0 then
     self.has_expiring_entries = true
     local ok, lerr, rev, nsid, nsb =
@@ -1093,6 +1121,7 @@ function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
       return nil, nil, lerr, false
     end
     revived = rev
+    warn_err = lerr
     if nsid then
       sid = nsid
       sid_bytes = nsb
@@ -1105,8 +1134,9 @@ function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
       end
       return nil, nil, lerr, false
     end
+    warn_err = lerr
   end
-  return sid, sid_bytes, nil, revived
+  return sid, sid_bytes, warn_err, revived
 end
 
 local function register_series_internal(self, metric_name, label_suffix, max_slot,
@@ -1119,7 +1149,18 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     return nil, nil, "Series key exceeds maximum 65535-byte shared_dict key length", false
   end
 
-  local full_err_msg = err_msg_lru_eviction or "lru eviction"
+  local full_err_msg = err_msg_lru_eviction or DEFAULT_FULL_ERR
+  local err_suffix = "; key index: add series: " .. metric_name .. label_suffix
+  local function format_warn(lerr, forced)
+    if not lerr and not forced then
+      return nil
+    end
+    if not lerr or lerr == "lru eviction" or lerr == "no memory" then
+      return report_eviction(self, full_err_msg, err_suffix)
+    end
+    return lerr
+  end
+
   local sid = dict:get(dkey)
   if sid then
     local sid_bytes = encode_u48(sid)
@@ -1128,27 +1169,24 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
       local ok, lerr, rev, nsid, nsb =
         self:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot, prealloc_slot0)
       if ok then
-        return nsid or sid, nsb or sid_bytes, nil, rev
+        return nsid or sid, nsb or sid_bytes, format_warn(lerr, false), rev
       end
       if lerr ~= "reclaimed" then
-        return nil, nil, lerr or full_err_msg, false
+        return nil, nil, format_warn(lerr, true), false
       end
     else
       local ok, lerr = self:ensure_no_expiry(sid, sid_bytes, max_slot)
       if ok then
-        return sid, sid_bytes, nil, false
+        return sid, sid_bytes, format_warn(lerr, false), false
       end
       if lerr ~= "reclaimed" then
-        return nil, nil, lerr or full_err_msg, false
+        return nil, nil, format_warn(lerr, true), false
       end
     end
   end
 
   local function notify_full()
-    if self.on_full_callback then
-      pcall(self.on_full_callback, full_err_msg)
-    end
-    return full_err_msg
+    return report_eviction(self, full_err_msg)
   end
 
   -- Unlocked fast-path checks before contending on v2_idx_lock
@@ -1166,7 +1204,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     end
   end
 
-  local locked, lock_err = acquire_lock(self)
+  local locked, lock_err, f_lock = acquire_lock(self)
   if not locked then
     return nil, nil, "Failed to acquire series index lock: " .. tostring(lock_err)
   end
@@ -1180,22 +1218,22 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
         renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_slot, prealloc_slot0)
       if ok then
         release_lock(self, locked)
-        return nsid or sid, nsb or sid_bytes, nil, rev
+        return nsid or sid, nsb or sid_bytes, format_warn(lerr, f_lock), rev
       end
       if lerr ~= "reclaimed" then
         release_lock(self, locked)
-        return nil, nil, lerr or full_err_msg, false
+        return nil, nil, format_warn(lerr, true), false
       end
       dict:delete(dkey)
     else
       local ok, lerr = ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
       if ok then
         release_lock(self, locked)
-        return sid, sid_bytes, nil, false
+        return sid, sid_bytes, format_warn(lerr, f_lock), false
       end
       if lerr ~= "reclaimed" then
         release_lock(self, locked)
-        return nil, nil, lerr or full_err_msg, false
+        return nil, nil, format_warn(lerr, true), false
       end
       dict:delete(dkey)
     end
@@ -1291,6 +1329,9 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     end
 
     if not pos then
+      if not bypass_watermark and is_below_watermark(self, dict) then
+        return false, nil, true
+      end
       local pos_err, f_pos
       pos, pos_err, f_pos = dict:incr(self.max_pos_key, 1, 0)
       f2 = f2 or f_pos
@@ -1488,12 +1529,8 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
 
   release_lock(self, locked)
 
-  if f1 or f2 or f3 or f4 or f5 or f6 or f7 or f_ac or f_mc then
-    local full_err = full_err_msg
-      .. "; key index: add series: " .. metric_name .. label_suffix
-    if self.on_full_callback then
-      pcall(self.on_full_callback, full_err)
-    end
+  if f_lock or f1 or f2 or f3 or f4 or f5 or f6 or f7 or f_ac or f_mc then
+    local full_err = report_eviction(self, full_err_msg, err_suffix)
     return new_sid, sid_bytes, full_err, false
   end
 
@@ -1553,14 +1590,11 @@ function SeriesStore:get_or_create(metric_name, label_suffix, max_slot, exptime,
   local sid, sid_bytes, lerr, revived =
     self:lookup_sid(metric_name, label_suffix, max_slot, exptime, prealloc_slot0)
   if lerr then
+    local full_err = lerr
     if lerr == "no memory" or lerr == "lru eviction" then
-      local full_err = err_msg_lru_eviction or "lru eviction"
-      if self.on_full_callback then
-        pcall(self.on_full_callback, full_err)
-      end
-      return nil, nil, full_err, false
+      full_err = report_eviction(self, err_msg_lru_eviction)
     end
-    return nil, nil, lerr, false
+    return sid, sid_bytes, full_err, revived
   end
   if sid then
     return sid, sid_bytes, nil, revived
@@ -1620,7 +1654,7 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
     return nil
   end
 
-  local locked, lock_err = acquire_lock(self)
+  local locked, lock_err, f_lock = acquire_lock(self)
   if not locked then
     return lock_err or err_msg_lru_eviction or "lock timeout"
   end
@@ -1645,8 +1679,11 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
 
   local _, verr, forcible = bump_del_ver(self)
   release_lock(self, locked)
-  if verr or forcible then
-    return verr or err_msg_lru_eviction or "lru eviction"
+  if verr then
+    return verr
+  end
+  if f_lock or forcible then
+    return report_eviction(self, err_msg_lru_eviction)
   end
   return nil
 end
@@ -1660,7 +1697,8 @@ function SeriesStore:remove(full_key, err_msg_lru_eviction)
   return self:remove_series(mname, lsuf, err_msg_lru_eviction, false)
 end
 
-function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec)
+function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
+                                   err_msg_lru_eviction)
   local dict = self.dict
   local kp = self.kp
   local max_pos = self:get_max_pos()
@@ -1693,11 +1731,14 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec)
   end
 
   local batch_size = 32
+  local any_forcible = false
+  local last_verr = nil
   for start_i = 1, total, batch_size do
-    local locked, lock_err = acquire_lock(self, lock_timeout_sec)
+    local locked, lock_err, f_lock = acquire_lock(self, lock_timeout_sec)
     if not locked then
       return lock_err or "lock timeout"
     end
+    any_forcible = any_forcible or f_lock
     local end_i = math_min(start_i + batch_size - 1, total)
     for idx = start_i, end_i do
       local sid = to_delete[idx]
@@ -1710,11 +1751,21 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec)
         end
       end
     end
-    bump_del_ver(self)
+    local _, verr, f_dv = bump_del_ver(self)
+    any_forcible = any_forcible or (f_dv == true)
+    if verr then
+      last_verr = verr
+    end
     release_lock(self, locked)
     if can_yield and end_i < total then
       ngx.sleep(0)
     end
+  end
+  if last_verr then
+    return last_verr
+  end
+  if any_forcible and err_msg_lru_eviction then
+    return report_eviction(self, err_msg_lru_eviction)
   end
   return nil
 end
