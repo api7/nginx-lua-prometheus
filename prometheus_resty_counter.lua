@@ -99,6 +99,7 @@ local function sync(_, self)
   local kp = st.kp or "\255"
   local safe_write = st.safe_write
   local ok = true
+  local saw_full = false
   local err, forcible
 
   if st.presync_hooks then
@@ -113,6 +114,7 @@ local function sync(_, self)
   dict:get(cp .. "v2_next_sid")
   dict:get(cp .. "v2_max_pos")
   dict:get(cp .. "v2_free_top")
+  dict:get(cp .. "v2_active_series")
   dict:get(cp .. "v2_has_expiring")
   dict:get(cp .. "v2_del_ver")
   dict:get(cp .. "v2_reclaim_cur")
@@ -172,11 +174,15 @@ local function sync(_, self)
         if forcible then
           ngx.log(ngx.ERR, "increasing slot counter in shdict: lru eviction: sid=", sid)
           ok = false
+          saw_full = true
         end
         if err then
           ngx.log(ngx.ERR, "error increasing slot counter in shdict: sid=", sid,
             ", err: ", err)
           ok = false
+          if err == "no memory" then
+            saw_full = true
+          end
         end
       end
     end
@@ -200,10 +206,14 @@ local function sync(_, self)
     if forcible then
       ngx.log(ngx.ERR, "increasing counter in shdict: lru eviction: key=", k)
       ok = false
+      saw_full = true
     end
     if err then
       ngx.log(ngx.ERR, "error increasing counter in shdict key: ", k, ", err: ", err)
       ok = false
+      if err == "no memory" then
+        saw_full = true
+      end
     end
     if value.t then
       local eok, eerr = dict:expire(k, value.t)
@@ -217,6 +227,11 @@ local function sync(_, self)
 
   if ok == false and self.error_metric_name then
     dict:incr(self.error_metric_name, 1, 0)
+  end
+  if saw_full and st.on_full_callbacks then
+    for _, cb_entry in pairs(st.on_full_callbacks) do
+      pcall(cb_entry.fn, cb_entry.msg)
+    end
   end
 
   return ok
@@ -295,6 +310,16 @@ function _M:set_presync_hook(owner, fn)
     self.state.presync_hooks = setmetatable({}, { __mode = "k" })
   end
   self.state.presync_hooks[owner] = fn
+end
+
+function _M:set_on_full_callback(owner, fn, msg)
+  if not fn then
+    return
+  end
+  if not self.state.on_full_callbacks then
+    self.state.on_full_callbacks = setmetatable({}, { __mode = "k" })
+  end
+  self.state.on_full_callbacks[owner] = { fn = fn, msg = msg }
 end
 
 function _M:incr_slot(sid, slot, step, sid_bytes)

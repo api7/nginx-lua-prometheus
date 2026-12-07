@@ -116,7 +116,12 @@ func main() {
 		Timeout:   10 * time.Second,
 		Transport: &http.Transport{DisableKeepAlives: true},
 	}
-	for _, endpoint := range []string{"/test_index", "/test_cleanup"} {
+	for _, endpoint := range []string{
+		"/test_index",
+		"/test_cleanup",
+		"/test_log_defer_hit",
+		"/test_log_defer_verify",
+	} {
 		resp, err := indexClient.Get("http://localhost:18001" + endpoint)
 		if err != nil {
 			log.Fatalf("Regression test %s failed: %v", endpoint, err)

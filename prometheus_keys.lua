@@ -341,13 +341,23 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     fallback_cutoff = math_max(dict:get(self.next_sid_key) or 0, self.known_next_sid)
   end
   local set_fn = dict.safe_set or dict.set
-  local locked = acquire_lock(self, 2)
+  local locked, lerr, f_lock = acquire_lock(self, 2)
   if not locked then
-    return false, fallback_cutoff
+    return false, fallback_cutoff,
+      "Failed to acquire series index lock: " .. tostring(lerr)
+  end
+  local function report_meta_eviction(f)
+    if not warm_only and f then
+      report_eviction(self, self.full_err_msg)
+      if self.error_metric_name then
+        dict:incr(self.error_metric_name, 1, 0)
+      end
+    end
   end
   existing = dict:get(mkey)
   if existing == buf then
     release_lock(self, locked)
+    report_meta_eviction(f_lock)
     return true
   end
   local wipe_old = false
@@ -376,26 +386,38 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     if not warm_only then
       log_ctl_write("metric metadata", wrote_meta, meta_err, meta_f)
     end
-    return wrote_meta == true, cutoff_sid
+    report_meta_eviction(f_lock or meta_f)
+    return wrote_meta == true, cutoff_sid, meta_err
+  end
+
+  local phase = ngx.get_phase and ngx.get_phase() or nil
+  if phase ~= nil and not can_yield_phases[phase]
+      and phase ~= "init_worker" and phase ~= "init" then
+    release_lock(self, locked)
+    report_meta_eviction(f_lock)
+    return false, cutoff_sid, "Failed to acquire series index lock: lock timeout"
   end
 
   release_lock(self, locked)
+  report_meta_eviction(f_lock)
   local rerr = self:remove_metric(metric_name, cutoff_sid, 2)
   if rerr then
     ngx.log(ngx.ERR, "failed to clean old series on metric shape change for " ..
       metric_name .. ": " .. tostring(rerr))
-    return false, cutoff_sid
+    return false, cutoff_sid, tostring(rerr)
   end
-  local locked2, lerr2 = acquire_lock(self, 2)
+  local locked2, lerr2, f_lock2 = acquire_lock(self, 2)
   if not locked2 then
     ngx.log(ngx.ERR, "failed to acquire lock to update metric metadata for " ..
       metric_name .. ": " .. tostring(lerr2))
-    return false, cutoff_sid
+    return false, cutoff_sid,
+      "Failed to acquire series index lock: " .. tostring(lerr2)
   end
   local wrote_meta, meta_err, meta_f = set_fn(dict, mkey, buf)
   release_lock(self, locked2)
   log_ctl_write("metric metadata", wrote_meta, meta_err, meta_f)
-  return wrote_meta == true, cutoff_sid
+  report_meta_eviction(f_lock2 or meta_f)
+  return wrote_meta == true, cutoff_sid, meta_err
 end
 
 function SeriesStore:get_metric_meta(metric_name)
@@ -447,7 +469,8 @@ function SeriesStore:start_timer()
 end
 
 function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
-                         auto_flush_expired, watermark_free_ratio, on_full_callback)
+                         auto_flush_expired, watermark_free_ratio, on_full_callback,
+                         error_metric_name, full_err_msg)
   local self = setmetatable({}, SeriesStore)
   prefix = prefix or "__ngx_prom__"
   self.dict = shared_dict
@@ -470,10 +493,8 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
   self.local_reclaim_cursor = 0
   self.wm_flush_cooldown_until = 0
   self.on_full_callback = on_full_callback
-  self.known_next_sid = shared_dict:get(self.next_sid_key) or 0
-  self.known_max_pos = shared_dict:get(self.max_pos_key) or 0
-  self.known_del_ver = shared_dict:get(self.del_ver_key) or 0
-  self.has_expiring_entries = (shared_dict:get(self.has_exp_key) == true)
+  self.error_metric_name = error_metric_name
+  self.full_err_msg = full_err_msg or DEFAULT_FULL_ERR
   self.timer_started = false
 
   local is_default_ratio = (watermark_free_ratio == nil)
@@ -540,9 +561,12 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
     end
   end
   if shared_dict.safe_add then
+    if shared_dict:get(self.del_ver_key) == nil then
+      local init_dv = math_floor((ngx.now and ngx.now() or 1) * 1000)
+      shared_dict:safe_add(self.del_ver_key, init_dv)
+    end
     local ctl_zero_keys = {
       self.reclaim_cursor_key,
-      self.del_ver_key,
       self.free_top_key,
       self.active_cnt_key,
     }
@@ -553,6 +577,10 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
       end
     end
   end
+  self.known_next_sid = shared_dict:get(self.next_sid_key) or 0
+  self.known_max_pos = shared_dict:get(self.max_pos_key) or 0
+  self.known_del_ver = shared_dict:get(self.del_ver_key) or 0
+  self.has_expiring_entries = (shared_dict:get(self.has_exp_key) == true)
 
   local interval = remove_expired_keys_interval or DEFAULT_REMOVE_EXPIRED_KEYS_INTERVAL
   self.remove_expired_keys_interval = interval
@@ -578,6 +606,7 @@ end
 local function release_series_pos_and_counts_locked(self, sid, pos, metric_name, dkey)
   local dict = self.dict
   local kp = self.kp
+  local any_forcible = false
   if #dkey <= MAX_SHDICT_KEY_LEN and dict:get(dkey) == sid then
     dict:delete(dkey)
   end
@@ -586,18 +615,22 @@ local function release_series_pos_and_counts_locked(self, sid, pos, metric_name,
   if dict:get(pkey) == sid then
     dict:delete(pkey)
     local top, err, f_ft = dict:incr(self.free_top_key, 1, 0)
+    any_forcible = any_forcible or (f_ft == true)
     log_ctl_write("free_top", top ~= nil and err == nil, err, f_ft)
     if top and not err then
       local set_fn = dict.safe_set or dict.set
       local ok_f, err_f, f_f = set_fn(dict, kp .. "F" .. encode_u48(top), pos)
+      any_forcible = any_forcible or (f_f == true)
       if not ok_f then
         if err_f ~= "no memory" then
           log_ctl_write("free_stack slot", false, err_f, f_f)
         end
         local rb_top, rb_err, f_rb = dict:incr(self.free_top_key, -1, 0)
+        any_forcible = any_forcible or (f_rb == true)
         log_ctl_write("free_top", rb_top ~= nil and rb_err == nil, rb_err, f_rb)
         if pos == dict:get(self.max_pos_key) then
           local np, np_err, f_np = dict:incr(self.max_pos_key, -1, 0)
+          any_forcible = any_forcible or (f_np == true)
           log_ctl_write("max_pos", np ~= nil and np_err == nil, np_err, f_np)
           if np and np < self.known_max_pos then
             self.known_max_pos = np
@@ -610,18 +643,23 @@ local function release_series_pos_and_counts_locked(self, sid, pos, metric_name,
   end
 
   local ac, ac_err, f_ac = dict:incr(self.active_cnt_key, -1, 0)
+  any_forcible = any_forcible or (f_ac == true)
   log_ctl_write("active_series counter", ac ~= nil and ac_err == nil, ac_err, f_ac)
   if ac and ac < 0 then
     local ok_ac, sac_err, sf_ac = dict:set(self.active_cnt_key, 0)
+    any_forcible = any_forcible or (sf_ac == true)
     log_ctl_write("active_series counter", ok_ac, sac_err, sf_ac)
   end
   local mcnt_key = self.prefix .. "mcnt:" .. metric_name
   local mc, mc_err, f_mc = dict:incr(mcnt_key, -1, 0)
+  any_forcible = any_forcible or (f_mc == true)
   log_ctl_write("metric series counter", mc ~= nil and mc_err == nil, mc_err, f_mc)
   if mc and mc < 0 then
     local ok_mc, smc_err, sf_mc = dict:set(mcnt_key, 0)
+    any_forcible = any_forcible or (sf_mc == true)
     log_ctl_write("metric series counter", ok_mc, smc_err, sf_mc)
   end
+  return any_forcible
 end
 
 -- Internal helper: must be called while holding idx_lock.
@@ -631,7 +669,7 @@ local function delete_series_locked(self, sid, sid_bytes, sval)
   local pos, max_slot, _, metric_name, label_suffix = unpack_srecord(sval)
   if not pos then
     dict:delete(kp .. "S" .. sid_bytes)
-    return false
+    return false, false
   end
 
   local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
@@ -643,8 +681,9 @@ local function delete_series_locked(self, sid, sid_bytes, sval)
     dict:delete(vprefix .. SLOT_BYTES[s])
   end
 
-  release_series_pos_and_counts_locked(self, sid, pos, metric_name, dkey)
-  return true
+  local any_forcible = release_series_pos_and_counts_locked(
+    self, sid, pos, metric_name, dkey)
+  return true, any_forcible
 end
 
 local function alloc_monotonic_sid_locked(self)
@@ -745,6 +784,7 @@ local function reclaim_expired_batch_locked(self, max_scan)
   local limit = math_min(max_pos, max_scan or 1024)
   local cur = dict:get(self.reclaim_cursor_key) or self.local_reclaim_cursor or 0
   local reclaimed = 0
+  local any_forcible = false
   for _ = 1, limit do
     cur = (cur % max_pos) + 1
     local sid = dict:get(kp .. "P" .. encode_u48(cur))
@@ -754,7 +794,11 @@ local function reclaim_expired_batch_locked(self, max_scan)
       if sval then
         local _, _, has_exp = unpack_srecord(sval)
         if has_exp and dict:get(kp .. "L" .. sb) == nil then
-          if delete_series_locked(self, sid, sb, sval) then
+          local deleted, del_f = delete_series_locked(self, sid, sb, sval)
+          if del_f then
+            any_forcible = true
+          end
+          if deleted then
             reclaimed = reclaimed + 1
             if reclaimed >= 32 then
               break
@@ -767,13 +811,15 @@ local function reclaim_expired_batch_locked(self, max_scan)
   self.local_reclaim_cursor = cur
   local set_fn = dict.safe_set or dict.set
   local ok_cur, cur_err, f_cur = set_fn(dict, self.reclaim_cursor_key, cur)
+  any_forcible = any_forcible or (f_cur == true)
   if ok_cur or cur_err ~= "no memory" then
     log_ctl_write("reclaim_cursor", ok_cur, cur_err, f_cur)
   end
   if reclaimed > 0 then
-    bump_del_ver(self)
+    local _, _, f_dv = bump_del_ver(self)
+    any_forcible = any_forcible or (f_dv == true)
   end
-  return reclaimed
+  return reclaimed, any_forcible
 end
 
 local function ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
@@ -937,6 +983,12 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
     bump_del_ver(self)
   end
 
+  local p_cur = dict:get(pkey)
+  if p_cur ~= nil and p_cur ~= sid then
+    cleanup_aborted_revival()
+    return false, "reclaimed", false, nil, nil
+  end
+
   local function attempt_revive()
     local new_sid, alloc_err, f_sid = alloc_monotonic_sid_locked(self)
     if not new_sid then
@@ -1011,7 +1063,9 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
   if not new_sid and is_oom then
     local now = ngx.now and ngx.now() or 0
     if can_try_reclaim_expired(self, dict, now) then
-      if reclaim_expired_batch_locked(self, 1024) > 0 then
+      local rec_n, rec_f = reclaim_expired_batch_locked(self, 1024)
+      rev_f = rev_f or rec_f
+      if rec_n > 0 then
         local r_sid, r_sb, r_err, r_oom, r_f = attempt_revive()
         new_sid, new_sid_bytes, rev_err, is_oom = r_sid, r_sb, r_err, r_oom
         rev_f = rev_f or r_f
@@ -1109,7 +1163,7 @@ function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
   end
   local sid_bytes = encode_u48(sid)
   local revived = false
-  local warn_err = nil
+  local warn_err
   if exptime and exptime > 0 then
     self.has_expiring_entries = true
     local ok, lerr, rev, nsid, nsb =
@@ -1245,7 +1299,8 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     if cur_mcnt >= max_series then
       local now = ngx.now and ngx.now() or 0
       if can_try_reclaim_expired(self, dict, now) then
-        reclaim_expired_batch_locked(self, 1024)
+        local _, rec_f = reclaim_expired_batch_locked(self, 1024)
+        f_lock = f_lock or rec_f
         did_reclaim = true
         cur_mcnt = dict:get(self.prefix .. "mcnt:" .. metric_name) or 0
       end
@@ -1262,7 +1317,8 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
   if not bypass_watermark and is_below_watermark(self, dict) then
     local now = ngx.now and ngx.now() or 0
     if not did_reclaim and can_try_reclaim_expired(self, dict, now) then
-      reclaim_expired_batch_locked(self, 1024)
+      local _, rec_f = reclaim_expired_batch_locked(self, 1024)
+      f_lock = f_lock or rec_f
       did_reclaim = true
     end
     if is_below_watermark(self, dict) then
@@ -1278,7 +1334,9 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     local now_oom = ngx.now and ngx.now() or 0
     if can_try_reclaim_expired(self, dict, now_oom) then
       did_reclaim = true
-      if reclaim_expired_batch_locked(self, 1024) > 0 then
+      local rec_n, rec_f = reclaim_expired_batch_locked(self, 1024)
+      f_lock = f_lock or rec_f
+      if rec_n > 0 then
         local r_sid, r_err, r_f1 = alloc_monotonic_sid_locked(self)
         new_sid, sid_err, f1 = r_sid, r_err, (f1 or r_f1)
       else
@@ -1501,7 +1559,9 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     local now_oom = ngx.now and ngx.now() or 0
     if can_try_reclaim_expired(self, dict, now_oom) then
       did_reclaim = true
-      if reclaim_expired_batch_locked(self, 1024) > 0 then
+      local rec_n, rec_f = reclaim_expired_batch_locked(self, 1024)
+      f_lock = f_lock or rec_f
+      if rec_n > 0 then
         committed, commit_err, is_oom = try_commit_pos_and_keys()
       else
         arm_reclaim_cooldown(self, dict, now_oom)
@@ -1574,11 +1634,15 @@ function SeriesStore:add(key_or_spec, err_msg_lru_eviction, exptime)
   local keys = type(key_or_spec) == "table" and key_or_spec or { key_or_spec }
   local last_err
   for _, full_key in ipairs(keys) do
-    local mname, lsuf = split_full_key(full_key)
-    local _, _, err = register_series_internal(
-      self, mname, lsuf, 0, exptime, err_msg_lru_eviction, nil, false)
-    if err then
-      last_err = err
+    if type(full_key) ~= "string" then
+      last_err = "Invalid key type: " .. type(full_key)
+    else
+      local mname, lsuf = split_full_key(full_key)
+      local _, _, err = register_series_internal(
+        self, mname, lsuf, 0, exptime, err_msg_lru_eviction, nil, false)
+      if err then
+        last_err = err
+      end
     end
   end
   return last_err
@@ -1663,6 +1727,7 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
   if cur_dsid and not seen[cur_dsid] then
     to_delete[#to_delete + 1] = cur_dsid
   end
+  local any_forcible = false
   for i = 1, #to_delete do
     local sid = to_delete[i]
     local sid_bytes = encode_u48(sid)
@@ -1670,7 +1735,8 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
     if sval then
       local _, _, _, mname, lsuf = unpack_srecord(sval)
       if mname == metric_name and lsuf == label_suffix then
-        delete_series_locked(self, sid, sid_bytes, sval)
+        local _, del_f = delete_series_locked(self, sid, sid_bytes, sval)
+        any_forcible = any_forcible or del_f
       end
     elseif dict:get(dkey) == sid then
       dict:delete(dkey)
@@ -1682,7 +1748,7 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
   if verr then
     return verr
   end
-  if f_lock or forcible then
+  if f_lock or forcible or any_forcible then
     return report_eviction(self, err_msg_lru_eviction)
   end
   return nil
@@ -1732,7 +1798,7 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
 
   local batch_size = 32
   local any_forcible = false
-  local last_verr = nil
+  local last_verr
   for start_i = 1, total, batch_size do
     local locked, lock_err, f_lock = acquire_lock(self, lock_timeout_sec)
     if not locked then
@@ -1747,7 +1813,8 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
       if sval then
         local _, _, _, mname = unpack_srecord(sval)
         if mname == metric_name then
-          delete_series_locked(self, sid, sid_bytes, sval)
+          local _, del_f = delete_series_locked(self, sid, sid_bytes, sval)
+          any_forcible = any_forcible or del_f
         end
       end
     end
@@ -1813,13 +1880,28 @@ local function scan_and_reclaim_expired(self)
   local skipped_series = 0
   local first_batch_logged = 0
   local last_skip_err
+  local had_forcible = false
+  local had_oom_skip = false
+  local had_err = false
+
+  local function finalize_cleanup_errors()
+    if had_forcible or had_oom_skip then
+      report_eviction(self, self.full_err_msg)
+    end
+    if (had_forcible or had_err or skipped_series > 0) and self.error_metric_name then
+      dict:incr(self.error_metric_name, 1, 0)
+    end
+  end
 
   local function flush_expired_batch()
     if batch_n == 0 then
       return
     end
-    local locked, lerr = acquire_lock(self)
+    local locked, lerr, f_lock = acquire_lock(self)
     if locked then
+      if f_lock then
+        had_forcible = true
+      end
       local reclaimed_any = false
       for i = 1, batch_n do
         local bsid = batch[i]
@@ -1827,18 +1909,32 @@ local function scan_and_reclaim_expired(self)
         local sval2 = dict:get(kp .. "S" .. bsb)
         if sval2 and string_byte(sval2, 8) == 1
             and dict:get(kp .. "L" .. bsb) == nil then
-          if delete_series_locked(self, bsid, bsb, sval2) then
+          local deleted, del_f = delete_series_locked(self, bsid, bsb, sval2)
+          if deleted then
             reclaimed_any = true
+          end
+          if del_f then
+            had_forcible = true
           end
         end
         batch[i] = nil
       end
       if reclaimed_any then
-        bump_del_ver(self)
+        local _, verr, f_dv = bump_del_ver(self)
+        if f_dv then
+          had_forcible = true
+        end
+        if verr then
+          had_err = true
+        end
       end
       release_lock(self, locked)
     else
       last_skip_err = lerr
+      had_err = true
+      if lerr == "no memory" then
+        had_oom_skip = true
+      end
       if skipped_series == 0 then
         first_batch_logged = batch_n
         ngx.log(ngx.ERR, "skipping expired series cleanup batch (" .. batch_n ..
@@ -1861,6 +1957,7 @@ local function scan_and_reclaim_expired(self)
           ngx.log(ngx.ERR, "skipped " .. skipped_series ..
             " expired series in total during cleanup: " .. tostring(last_skip_err))
         end
+        finalize_cleanup_errors()
         return
       end
     end
@@ -1887,6 +1984,7 @@ local function scan_and_reclaim_expired(self)
     ngx.log(ngx.ERR, "skipped " .. skipped_series ..
       " expired series in total during cleanup: " .. tostring(last_skip_err))
   end
+  finalize_cleanup_errors()
 end
 
 function SeriesStore:remove_expired_keys()
@@ -1911,6 +2009,9 @@ function SeriesStore:remove_expired_keys()
 
   if not ok then
     ngx.log(ngx.ERR, "failed to remove expired keys: ", tostring(err))
+    if self.error_metric_name then
+      dict:incr(self.error_metric_name, 1, 0)
+    end
   end
 
   if not self.auto_flush_expired or not dict.flush_expired

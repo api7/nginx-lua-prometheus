@@ -2470,6 +2470,11 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   ngx.logs = nil
 
   sleep(2)
+  local skip_cbs = 0
+  p.key_index.on_full_callback = function()
+    skip_cbs = skip_cbs + 1
+  end
+  local err_before_skip = d:get("nginx_metric_errors_total") or 0
   d.add = function(sd, k, v, exp)
     if k == "__ngx_prom__v2_idx_lock" then
       return false, "no memory", false
@@ -2478,11 +2483,17 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   end
   p.key_index:remove_expired_keys()
   d.add = orig_add
+  p.key_index.on_full_callback = nil
   luaunit.assertStrContains(table.concat(ngx.logs or {}, "\n"),
     "skipping expired series cleanup batch")
+  luaunit.assertEquals(skip_cbs, 1)
+  luaunit.assertEquals(d:get("nginx_metric_errors_total"), err_before_skip + 1)
   ngx.logs = nil
 
-  -- 3. Shape change keeps old M<metric> active if remove_metric fails under contention
+  -- 3. Shape change keeps old M<metric> active if remove_metric fails under contention,
+  --    defers log-phase observations without corrupting pre-cutoff slots, and wipes
+  --    pre-cutoff series before flushing deferred observations in yieldable sync().
+  local orig_shape_phase = ngx.get_phase
   local ds = setmetatable({}, SimpleDict)
   ngx.shared.shape_dict = ds
   local ps1 = require("prometheus").init("shape_dict")
@@ -2495,23 +2506,47 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   ds.add = function(sd, k, v, exp)
     if k == "__ngx_prom__v2_idx_lock" then
       lock_calls = lock_calls + 1
-      if lock_calls >= 3 then
+      if lock_calls >= 2 then
         return false, "exists", false
       end
     end
     return orig_ds_add(sd, k, v, exp)
   end
   local ps2 = require("prometheus").init("shape_dict")
-  ps2:histogram("shape_h", "Shape", {"k"}, {10})
+  local hs2 = ps2:histogram("shape_h", "Shape", {"k"}, {10})
   ds.add = orig_ds_add
   ngx.logs = nil
-  -- Old descriptor {1} remains until cleanup succeeds on retry
+  -- Old descriptor {1} remains until cleanup succeeds on yieldable retry
   local meta_before = ps2.key_index:get_metric_meta("shape_h")
   luaunit.assertEquals(meta_before.le_suffixes[1], 'le="1"}')
-  local ps3 = require("prometheus").init("shape_dict")
-  ps3:histogram("shape_h", "Shape", {"k"}, {10})
-  local meta_after = ps3.key_index:get_metric_meta("shape_h")
+  luaunit.assertFalse(hs2._meta_synced)
+
+  -- In log_by_lua, hs2:observe defers without writing into old {1} slots or running remove_metric
+  local old_shape_sid = ds:get('\255Dshape_h\0{k="v"}')
+  luaunit.assertNotNil(old_shape_sid)
+  local old_shape_sb = require("prometheus_resty_counter").encode_u48(old_shape_sid)
+  ngx.get_phase = function() return "log" end
+  hs2:observe(5, {"v"})
+  ngx.get_phase = orig_shape_phase
+  luaunit.assertEquals(ps2.key_index:get_metric_meta("shape_h").le_suffixes[1], 'le="1"}')
+  luaunit.assertEquals(ds:get("\255V" .. old_shape_sb .. string.char(0)), 0.5)
+  luaunit.assertEquals(ds:get("\255V" .. old_shape_sb .. string.char(1)), 1)
+  luaunit.assertNil(ds:get("\255V" .. old_shape_sb .. string.char(2)))
+  luaunit.assertEquals(ps2._deferred_count, 1)
+
+  -- Yieldable timer sync cleans pre-cutoff {1} series, publishes {10}, and flushes deferred 5
+  ngx.get_phase = function() return "timer" end
+  ps2._counter:sync()
+  ngx.get_phase = orig_shape_phase
+  luaunit.assertNil(ds:get("\255S" .. old_shape_sb))
+  local meta_after = ps2.key_index:get_metric_meta("shape_h")
   luaunit.assertEquals(meta_after.le_suffixes[1], 'le="10"}')
+  luaunit.assertTrue(hs2._meta_synced)
+  local post_sync_samples = parse_samples(ps2)
+  luaunit.assertEquals(post_sync_samples['shape_h_bucket{k="v",le="10"}'], 1)
+  luaunit.assertEquals(post_sync_samples['shape_h_count{k="v"}'], 1)
+  luaunit.assertEquals(post_sync_samples['shape_h_sum{k="v"}'], 5)
+  luaunit.assertEquals(post_sync_samples["nginx_metric_errors_total"], 0)
 
   -- 4. Schema cleanup after flush_all() uses conditional add() and never overwrites peer lock
   local dv1 = setmetatable({}, SimpleDict)
@@ -2728,6 +2763,9 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   ngx.logs = nil
 
   luaunit.assertNil(pp.key_index:add('widen_h{k="a"}', "eviction"))
+  luaunit.assertStrContains(pp.key_index:add(123), "Invalid key type")
+  luaunit.assertStrContains(pp.key_index:add({true}), "Invalid key type")
+  luaunit.assertTrue((dp:get("__ngx_prom__v2_del_ver") or 0) >= 5000000)
   local widen_sid = dp:get('\255Dwiden_h\0{k="a"}')
   luaunit.assertNotNil(widen_sid)
   local widen_sb = require("prometheus_resty_counter").encode_u48(widen_sid)
@@ -2739,6 +2777,76 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   for slot = 0, 3 do
     luaunit.assertNil(dp:get("\255V" .. widen_sb .. string.char(slot)))
   end
+
+  -- Histogram deferral + cached expiring series (near-expiry & post-expiry) lock timeout in log phase
+  local orig_end_phase = ngx.get_phase
+  local t_def = 8000
+  ngx.now = function() return t_def end
+  local d_def = setmetatable({now_fn = function() return t_def end}, SimpleDict)
+  ngx.shared.def_exp_dict = d_def
+  local def_full_cbs = 0
+  local p_def = require("prometheus").init("def_exp_dict", {
+    on_full_callback = function() def_full_cbs = def_full_cbs + 1 end,
+  })
+  local c_def_exp = p_def:counter("def_exp_c", "Deferred expiring counter", {"k"}, 2)
+  local h_def_exp = p_def:histogram("def_exp_h", "Deferred expiring hist", {"k"}, {1, 10}, 2)
+  local g_def = p_def:gauge("def_lazy_g", "Lazy gauge OOM callback", {"k"})
+
+  -- Cold histogram deferral under log-phase lock contention
+  d_def:set("__ngx_prom__v2_idx_lock", 888888, 5)
+  ngx.get_phase = function() return "log" end
+  h_def_exp:observe(0.5, {"cold_h"})
+  h_def_exp:observe(5.0, {"cold_h"})
+  ngx.get_phase = orig_end_phase
+  d_def:delete("__ngx_prom__v2_idx_lock")
+  p_def._counter:sync()
+  local def_s1 = parse_samples(p_def)
+  luaunit.assertEquals(def_s1['def_exp_h_bucket{k="cold_h",le="1"}'], 1)
+  luaunit.assertEquals(def_s1['def_exp_h_bucket{k="cold_h",le="10"}'], 2)
+  luaunit.assertEquals(def_s1['def_exp_h_bucket{k="cold_h",le="+Inf"}'], 2)
+  luaunit.assertEquals(def_s1['def_exp_h_count{k="cold_h"}'], 2)
+  luaunit.assertEquals(def_s1['def_exp_h_sum{k="cold_h"}'], 5.5)
+  luaunit.assertEquals(def_s1["nginx_metric_errors_total"], 0)
+
+  -- Seed cached expiring series, buffer +5 unsynced, then hit near-expiry (ttl=0.02 <= 0.05)
+  -- lock contention in log phase: buffered +5 MUST survive and +3 MUST be deferred!
+  c_def_exp:inc(10, {"near"})
+  c_def_exp:inc(4, {"expired_cached"})
+  p_def._counter:sync()
+  t_def = 8000.5
+  c_def_exp:inc(5, {"near"})
+  t_def = 8001.98
+  d_def:set("__ngx_prom__v2_idx_lock", 888888, 5)
+  ngx.get_phase = function() return "log" end
+  c_def_exp:inc(3, {"near"})
+  ngx.get_phase = orig_end_phase
+  d_def:delete("__ngx_prom__v2_idx_lock")
+  t_def = 8001.99
+  p_def._counter:sync()
+  local def_s2 = parse_samples(p_def)
+  luaunit.assertEquals(def_s2['def_exp_c{k="near"}'], 18)
+  luaunit.assertEquals(def_s2["nginx_metric_errors_total"], 0)
+
+  -- Advance past expiry while "expired_cached" is still cached in worker lookup, hit log lock timeout
+  t_def = 8005.0
+  d_def:set("__ngx_prom__v2_idx_lock", 888888, 5)
+  ngx.get_phase = function() return "log" end
+  c_def_exp:inc(7, {"expired_cached"})
+  ngx.get_phase = orig_end_phase
+  d_def:delete("__ngx_prom__v2_idx_lock")
+  p_def._counter:sync()
+  local def_s3 = parse_samples(p_def)
+  luaunit.assertEquals(def_s3['def_exp_c{k="expired_cached"}'], 7)
+  luaunit.assertEquals(def_s3["nginx_metric_errors_total"], 0)
+
+  -- Lazy gauge and counter slot OOM/eviction invoke on_full_callback
+  g_def:set(1, {"willnotfit"})
+  luaunit.assertEquals(def_full_cbs, 1)
+  c_def_exp:inc(1, {"willnotfit"})
+  p_def._counter:sync()
+  luaunit.assertTrue(def_full_cbs >= 2)
+  ngx.logs = nil
+
   ngx.now = orig_now
 end
 

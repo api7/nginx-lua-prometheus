@@ -427,6 +427,15 @@ local function can_defer_on_lock_timeout(err)
     and phase ~= "init_worker" and phase ~= "init"
 end
 
+local function get_live_overflow_entry(parent, metric)
+  local ov = metric._overflow_entry
+  if ov and metric._dict:get(ov.skey) ~= nil then
+    return ov, nil
+  end
+  local err = ensure_overflow_entry(parent, metric)
+  return metric._overflow_entry, err or ERR_MSG_LRU_EVICTION
+end
+
 -- Resolves (metric, ckey, label_suffix or label_values) -> worker-cached series handle:
 --   entry = { sid, sid_bytes, vkey0, skey, check_at, lease_until, is_overflow }
 local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
@@ -444,14 +453,11 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
 
   if parent.on_full == "overflow" and self.label_count > 0
       and ckey == self._overflow_ckey then
-    local ov_err
-    if not self._overflow_entry or self._dict:get(self._overflow_entry.skey) == nil then
-      ov_err = ensure_overflow_entry(parent, self)
+    local ov, ov_err = get_live_overflow_entry(parent, self)
+    if ov then
+      return ov, nil
     end
-    if self._overflow_entry then
-      return self._overflow_entry, nil
-    end
-    return nil, ov_err or ERR_MSG_LRU_EVICTION
+    return nil, ov_err, ckey, self._overflow_suffix
   end
 
   local entry = self.lookup[ckey]
@@ -466,21 +472,17 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
   local cached_warn_err
   if entry then
     if entry.is_overflow then
-      local ov_err
-      if self._dict:get(entry.skey) == nil then
-        ov_err = ensure_overflow_entry(parent, self)
-        entry = self._overflow_entry
-        if entry then
-          self.lookup[ckey] = entry
-        else
-          self.lookup[ckey] = nil
-          self.lookup_cold[ckey] = nil
-        end
-      end
+      local ov, ov_err = get_live_overflow_entry(parent, self)
+      entry = ov
       if entry then
+        self.lookup[ckey] = entry
         return entry, nil
       end
-      return nil, ov_err or ERR_MSG_LRU_EVICTION
+      self.lookup[ckey] = nil
+      self.lookup_cold[ckey] = nil
+      local lsuf = pre_label_suffix
+        or format_label_suffix(self.label_names, label_values)
+      return nil, ov_err, ckey, lsuf
     elseif self.exptime and self.exptime > 0 then
       now = ngx.now()
       local is_gauge = (self.typ == TYPE_GAUGE)
@@ -508,7 +510,9 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
                 self.lookup_cold[ckey] = nil
                 entry = nil
               else
-                if parent._counter then
+                local lkey_now = store.kp .. "L" .. entry.sid_bytes
+                if parent._counter and (lerr ~= ERR_LOCK_TIMEOUT
+                    or self._dict:get(lkey_now) == nil) then
                   parent._counter:discard_sid(entry.sid, self.max_slot)
                 end
                 self.lookup[ckey] = nil
@@ -517,18 +521,25 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
                 if store.on_full_callback and cap_err then
                   pcall(store.on_full_callback, ERR_MSG_LRU_EVICTION)
                 end
+                local ov_err
                 if parent.on_full == "overflow" and self.label_count > 0
                     and cap_err then
-                  if not self._overflow_entry
-                      or self._dict:get(self._overflow_entry.skey) == nil then
-                    ensure_overflow_entry(parent, self)
-                  end
-                  if self._overflow_entry then
+                  local ov
+                  ov, ov_err = get_live_overflow_entry(parent, self)
+                  if ov then
                     parent:record_overflow(self.name)
-                    return self._overflow_entry, nil
+                    return ov, nil
                   end
                 end
-                return nil, cap_err and ERR_MSG_LRU_EVICTION or (lerr or ERR_MSG_LRU_EVICTION)
+                local err_out = can_defer_on_lock_timeout(ov_err) and ov_err
+                  or (cap_err and ERR_MSG_LRU_EVICTION
+                  or (lerr or ERR_MSG_LRU_EVICTION))
+                if can_defer_on_lock_timeout(err_out) then
+                  local lsuf = pre_label_suffix
+                    or format_label_suffix(self.label_names, label_values)
+                  return nil, err_out, ckey, lsuf
+                end
+                return nil, err_out
               end
             else
               if revived then
@@ -583,23 +594,27 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
   local label_suffix = pre_label_suffix or format_label_suffix(self.label_names, label_values)
   if parent.on_full == "overflow" and self.label_count > 0
       and label_suffix == self._overflow_suffix then
-    local ov_err
-    if not self._overflow_entry or self._dict:get(self._overflow_entry.skey) == nil then
-      ov_err = ensure_overflow_entry(parent, self)
+    local ov, ov_err = get_live_overflow_entry(parent, self)
+    if ov then
+      cache_put_hot(self, ckey, ov)
+      return ov, nil
     end
-    if self._overflow_entry then
-      cache_put_hot(self, ckey, self._overflow_entry)
-      return self._overflow_entry, nil
-    end
-    return nil, ov_err or ERR_MSG_LRU_EVICTION
+    return nil, ov_err, ckey, label_suffix
   end
 
   if not self.is_error_metric and self._meta_synced == false then
-    if store:put_metric_meta(
-        self.name, self.typ, self.help, self.le_suffixes, false, self._meta_cutoff_sid) then
-      self._meta_synced = true
-      self._meta_cutoff_sid = nil
+    if self.typ ~= TYPE_GAUGE and can_defer_on_lock_timeout(ERR_LOCK_TIMEOUT) then
+      return nil, ERR_LOCK_TIMEOUT, ckey, label_suffix
     end
+    local synced, _, meta_err = store:put_metric_meta(
+      self.name, self.typ, self.help, self.le_suffixes, false, self._meta_cutoff_sid)
+    if not synced then
+      return nil, meta_err or ("Failed to sync metric metadata for " .. self.name),
+        ckey, label_suffix
+    end
+    self._meta_synced = true
+    self._meta_cutoff_sid = nil
+    ensure_overflow_entry(parent, self)
   end
 
   local sid, sid_bytes, store_err, revived = store:get_or_create(
@@ -610,17 +625,18 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
   end
 
   if not sid then
+    local ov_err
     if parent.on_full == "overflow" and self.label_count > 0
         and is_capacity_error(store_err) then
-      if not self._overflow_entry or self._dict:get(self._overflow_entry.skey) == nil then
-        ensure_overflow_entry(parent, self)
-      end
-      if self._overflow_entry then
+      local ov
+      ov, ov_err = get_live_overflow_entry(parent, self)
+      if ov then
         parent:record_overflow(self.name)
-        return self._overflow_entry, nil
+        return ov, nil
       end
     end
-    return nil, store_err, ckey, label_suffix
+    local err_out = can_defer_on_lock_timeout(ov_err) and ov_err or store_err
+    return nil, err_out, ckey, label_suffix
   end
 
   if not self.is_error_metric and self._meta_synced ~= false then
@@ -773,6 +789,9 @@ local function inc_gauge(self, value, label_values)
   if dict:get(entry.skey) == nil then
     dict:delete(entry.vkey0)
   elseif ierr or forcible then
+    if (forcible or ierr == "no memory") and self._store.on_full_callback then
+      pcall(self._store.on_full_callback, ERR_MSG_LRU_EVICTION)
+    end
     self._log_error_kv(self.name, num, ierr or ERR_MSG_LRU_EVICTION)
   end
 end
@@ -798,6 +817,9 @@ local function set_gauge(self, value, label_values)
   if self._dict:get(entry.skey) == nil then
     self._dict:delete(entry.vkey0)
   elseif serr or forcible then
+    if (forcible or serr == "no memory") and self._store.on_full_callback then
+      pcall(self._store.on_full_callback, ERR_MSG_LRU_EVICTION)
+    end
     self._log_error_kv(self.name, num, serr or ERR_MSG_LRU_EVICTION)
   end
 end
@@ -1116,7 +1138,9 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
     end
   end
 
-  ensure_overflow_entry(self, metric)
+  if metric._meta_synced ~= false then
+    ensure_overflow_entry(self, metric)
+  end
 
   self.registry[name] = metric
   self.metric_order[#self.metric_order + 1] = name
@@ -1220,7 +1244,8 @@ function Prometheus.init(dict_name, options_or_prefix)
   self.key_index = series_store_lib.new(
     self.dict, KEY_INDEX_PREFIX,
     self.remove_expired_keys_interval, self.auto_flush_expired,
-    watermark_free_ratio, on_full_callback)
+    watermark_free_ratio, on_full_callback,
+    self.error_metric_name, ERR_MSG_LRU_EVICTION)
   self._seen_del_ver = self.dict:get(self.key_index.del_ver_key) or 0
 
   self.initialized = true
@@ -1262,6 +1287,8 @@ function Prometheus:init_worker(sync_interval)
   end
   self._counter = counter_instance
   counter_instance:set_presync_hook(self, flush_deferred_series)
+  counter_instance:set_on_full_callback(
+    self, self.key_index.on_full_callback, ERR_MSG_LRU_EVICTION)
   self.key_index:start_timer()
 end
 
@@ -1530,6 +1557,7 @@ function Prometheus:metric_data(options)
             m.name, m.typ, m.help, m.le_suffixes, false, m._meta_cutoff_sid) then
           m._meta_synced = true
           m._meta_cutoff_sid = nil
+          ensure_overflow_entry(self, m)
         else
           still_unsynced = true
         end
