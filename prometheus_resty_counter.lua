@@ -93,31 +93,41 @@ end
 
 _M.safe_incr_slot = safe_incr_slot
 
-local function sync(_, self)
+local function lease_is_live(dict, kp, sb, exptime)
+  local skey = kp .. "S" .. sb
+  local sval = dict:get(skey)
+  if sval == nil or string_byte(sval, 8) ~= 1 then
+    return sval ~= nil
+  end
+  local lkey = kp .. "L" .. sb
+  local lease_err
+  if dict:get(lkey) ~= nil then
+    if not exptime then
+      return true
+    end
+    local renewed, err = dict:expire(lkey, exptime)
+    if renewed then
+      return true
+    elseif err ~= "not found" then
+      if dict:get(lkey) ~= nil then
+        return true, err
+      end
+      lease_err = err
+    end
+  end
+  -- A peer can upgrade this SID to permanent between reading S and L.
+  sval = dict:get(skey)
+  return sval ~= nil and string_byte(sval, 8) ~= 1, lease_err
+end
+
+local function flush_increments(self)
   local dict = self.dict
   local st = self.state
   local kp = st.kp or "\255"
   local safe_write = st.safe_write
   local ok = true
   local saw_full = false
-  local err, forcible
-
-  if st.presync_hooks then
-    for owner, fn in pairs(st.presync_hooks) do
-      fn(owner)
-    end
-  end
-
-  -- Keep shared control counters warm in the shdict LRU queue
-  local cp = st.ctl_prefix
-  dict:get(cp .. "schema_ver")
-  dict:get(cp .. "v2_next_sid")
-  dict:get(cp .. "v2_max_pos")
-  dict:get(cp .. "v2_free_top")
-  dict:get(cp .. "v2_active_series")
-  dict:get(cp .. "v2_has_expiring")
-  dict:get(cp .. "v2_del_ver")
-  dict:get(cp .. "v2_reclaim_cur")
+  local _, err, forcible
 
   clear_tab(alive_sids)
 
@@ -127,20 +137,10 @@ local function sync(_, self)
   local leases = self.leases
   for sid, exptime in pairs(leases) do
     local sb = cache_sid_bytes(st, sid, nil)
-    local alive = false
-    local sval = dict:get(kp .. "S" .. sb)
-    if sval ~= nil then
-      if string_byte(sval, 8) ~= 1 then
-        alive = true
-      elseif dict:get(kp .. "L" .. sb) ~= nil then
-        local eok, eerr = dict:expire(kp .. "L" .. sb, exptime)
-        if eok then
-          alive = true
-        elseif eerr ~= "not found" then
-          ngx.log(ngx.ERR, "error renewing lease in shdict: ", eerr)
-          ok = false
-        end
-      end
+    local alive, lease_err = lease_is_live(dict, kp, sb, exptime)
+    if lease_err then
+      ngx.log(ngx.ERR, "error renewing lease in shdict: ", lease_err)
+      ok = false
     end
     alive_sids[sid] = alive
   end
@@ -154,14 +154,7 @@ local function sync(_, self)
     local sb = cache_sid_bytes(st, sid, nil)
     local alive = alive_sids[sid]
     if alive == nil then
-      local sval = dict:get(kp .. "S" .. sb)
-      if sval == nil then
-        alive = false
-      elseif string_byte(sval, 8) == 1 then
-        alive = dict:get(kp .. "L" .. sb) ~= nil
-      else
-        alive = true
-      end
+      alive = lease_is_live(dict, kp, sb)
       alive_sids[sid] = alive
     end
     if alive then
@@ -234,6 +227,34 @@ local function sync(_, self)
     end
   end
 
+  return ok
+end
+
+local function sync(_, self)
+  local st = self.state
+  local dict = self.dict
+  -- Keep shared control counters warm in the shdict LRU queue.
+  local cp = st.ctl_prefix
+  dict:get(cp .. "schema_ver")
+  dict:get(cp .. "v2_next_sid")
+  dict:get(cp .. "v2_max_pos")
+  dict:get(cp .. "v2_free_top")
+  dict:get(cp .. "v2_active_series")
+  dict:get(cp .. "v2_has_expiring")
+  dict:get(cp .. "v2_del_ver")
+  dict:get(cp .. "v2_reclaim_cur")
+
+  -- Deferred registrations can yield waiting for the index lock. Publish
+  -- pending live SIDs first, then flush the deltas produced by replay.
+  local ok = flush_increments(self)
+  if st.presync_hooks then
+    for owner, fn in pairs(st.presync_hooks) do
+      fn(owner)
+    end
+    if next(self.slot_increments) or next(self.increments) or next(self.leases) then
+      return flush_increments(self) and ok
+    end
+  end
   return ok
 end
 

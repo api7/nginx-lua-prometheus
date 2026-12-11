@@ -382,9 +382,14 @@ local function ensure_overflow_entry(parent, metric)
     max_slot = metric.max_slot,
     prealloc_slot0 = false,
     bypass_watermark = true,
+    bucket_layout = metric._bucket_layout,
   }
   local err = parent.key_index:add(spec, ERR_MSG_LRU_EVICTION, nil)
   if spec.sid then
+    local shape_err = parent.key_index:histogram_layout_error(metric.name, metric._bucket_layout)
+    if shape_err then
+      return shape_err
+    end
     local kp = parent.key_index.kp
     metric._overflow_entry = {
       sid = spec.sid,
@@ -514,11 +519,8 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
                 self.lookup_cold[ckey] = nil
                 entry = nil
               else
-                local lkey_now = store.kp .. "L" .. entry.sid_bytes
-                if parent._counter and (lerr ~= ERR_LOCK_TIMEOUT
-                    or self._dict:get(lkey_now) == nil) then
-                  parent._counter:discard_sid(entry.sid, self.max_slot)
-                end
+                -- A failed renewal can leave the old SID live. sync() checks
+                -- that SID before flushing deltas accepted before this write.
                 self.lookup[ckey] = nil
                 self.lookup_cold[ckey] = nil
                 local cap_err = is_capacity_error(lerr)
@@ -531,7 +533,7 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
                   local ov
                   ov, ov_err = get_live_overflow_entry(parent, self)
                   if ov then
-                    parent:record_overflow(self.name)
+                    parent:record_overflow(self.name, lerr)
                     return ov, nil
                   end
                 end
@@ -601,13 +603,12 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
       return nil, ERR_LOCK_TIMEOUT, ckey, label_suffix
     end
     local synced, _, meta_err = store:put_metric_meta(
-      self.name, self.typ, self.help, self.le_suffixes, false, self._meta_cutoff_sid)
+      self.name, self.typ, self.help, self.le_suffixes)
     if not synced then
       return nil, meta_err or ("Failed to sync metric metadata for " .. self.name),
         ckey, label_suffix
     end
     self._meta_synced = true
-    self._meta_cutoff_sid = nil
     ensure_overflow_entry(parent, self)
   end
 
@@ -623,7 +624,7 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
 
   local sid, sid_bytes, store_err, revived = store:get_or_create(
     self.name, label_suffix, self.max_slot, self.exptime,
-    ERR_MSG_LRU_EVICTION, self.max_series, self.typ ~= TYPE_GAUGE)
+    ERR_MSG_LRU_EVICTION, self.max_series, self.typ ~= TYPE_GAUGE, false, self._bucket_layout)
   if revived then
     invalidate_parent_lookups(parent)
   end
@@ -635,7 +636,7 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
       local ov
       ov, ov_err = get_live_overflow_entry(parent, self)
       if ov then
-        parent:record_overflow(self.name)
+        parent:record_overflow(self.name, store_err)
         return ov, nil
       end
     end
@@ -643,7 +644,12 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
     return nil, err_out, ckey, label_suffix
   end
 
-  if not self.is_error_metric and self._meta_synced ~= false then
+  -- get_or_create can yield while the layout changes in a peer worker.
+  local shape_err = store:histogram_layout_error(self.name, self._bucket_layout)
+  if shape_err then
+    return nil, shape_err
+  end
+  if not self.is_error_metric and self.typ ~= TYPE_HISTOGRAM and self._meta_synced ~= false then
     store:put_metric_meta(self.name, self.typ, self.help, self.le_suffixes, true)
   end
 
@@ -713,7 +719,11 @@ local function defer_series_slots(self, ckey, label_suffix, slot0_delta,
   else
     item.seq = next_op_seq(parent)
     if self.exptime and self.exptime > 0 then
-      item.expire_at = ngx.now() + self.exptime
+      local now = ngx.now()
+      if now >= item.expire_at then
+        item.slots = {}
+      end
+      item.expire_at = now + self.exptime
     end
   end
   local slots = item.slots
@@ -734,10 +744,9 @@ local function sync_unsynced_meta(self)
     local m = self.registry[mname]
     if m and not m.is_error_metric and m._meta_synced == false then
       local synced, _, meta_err = store:put_metric_meta(
-        m.name, m.typ, m.help, m.le_suffixes, false, m._meta_cutoff_sid)
+        m.name, m.typ, m.help, m.le_suffixes)
       if synced then
         m._meta_synced = true
-        m._meta_cutoff_sid = nil
         ensure_overflow_entry(self, m)
       else
         if meta_err == "no memory" then
@@ -766,7 +775,9 @@ end
 
 local function flush_deferred_inner(parent)
   sync_unsynced_meta(parent)
-  while parent._deferred_count > 0 and parent._deferred do
+  -- Detach one bounded queue. New observations arriving while replay yields
+  -- belong to the next sync so they cannot keep this sync running forever.
+  if parent._deferred_count > 0 and parent._deferred then
     local map = parent._deferred
     parent._deferred = nil
     parent._deferred_count = 0
@@ -789,7 +800,7 @@ local function flush_deferred_inner(parent)
           if err then
             m._log_error(err)
           end
-          if entry then
+          if entry and (item.expire_at <= 0 or ngx.now() < item.expire_at) then
             if not entry.is_overflow and m.exptime and m.exptime > 0 then
               c:touch_lease(entry.sid, m.exptime, entry.sid_bytes)
             end
@@ -809,7 +820,7 @@ local function flush_deferred_series(parent)
   end
   local phase = ngx.get_phase and ngx.get_phase() or nil
   if parent._flushing_deferred then
-    if not (phase and can_yield_phases[phase]) then
+    if parent._flush_owner == coroutine.running() or not (phase and can_yield_phases[phase]) then
       return
     end
     for _ = 1, 5000 do
@@ -827,7 +838,9 @@ local function flush_deferred_series(parent)
     return
   end
   parent._flushing_deferred = true
+  parent._flush_owner = coroutine.running()
   local ok, err = pcall(flush_deferred_inner, parent)
+  parent._flush_owner = nil
   parent._flushing_deferred = false
   parent._inflight_deleted = nil
   if not ok then
@@ -865,8 +878,8 @@ local function inc_gauge(self, value, label_values)
   if value == nil then
     num = 1
   else
-    num = to_finite_number(value)
-    if not num then
+    num = tonumber(value)
+    if not num or num ~= num then
       self._log_error_kv(self.name, value, "Invalid numeric value")
       return
     end
@@ -895,8 +908,8 @@ local function set_gauge(self, value, label_values)
     self._log_error("No value passed for " .. self.name)
     return
   end
-  local num = to_finite_number(value)
-  if not num then
+  local num = tonumber(value)
+  if not num or num ~= num then
     self._log_error_kv(self.name, value, "Invalid numeric value")
     return
   end
@@ -1238,17 +1251,17 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
     metric.buckets = b_list
     metric.bucket_count = b_count
     metric.le_suffixes = le_suffixes
+    metric._bucket_layout = series_store_lib.pack_bucket_layout(le_suffixes)
   end
 
   if name ~= self.error_metric_name then
-    local synced, cutoff_sid, meta_err =
+    local synced, _, meta_err =
       self.key_index:put_metric_meta(name, typ, help, le_suffixes)
     metric._meta_synced = (synced == true)
     if not synced then
       if meta_err == "no memory" then
         self.dict:incr(self.error_metric_name, 1, 0)
       end
-      metric._meta_cutoff_sid = cutoff_sid
       self._has_unsynced_meta = true
     end
   end
@@ -1616,7 +1629,8 @@ local function emit_metric_family(self, m, series_list, output, out_n)
           end
 
           out_n = out_n + 1
-          output[out_n] = full_mname .. item.lsuf .. " " .. tostring(val) .. "\n"
+          local sample = val == math_huge and "+Inf" or val == -math_huge and "-Inf" or tostring(val)
+          output[out_n] = full_mname .. item.lsuf .. " " .. sample .. "\n"
         end
       elseif type(gerr) == "string" then
         self:log_error("Error getting '", m.name .. item.lsuf, "': ", gerr)
@@ -1664,7 +1678,9 @@ function Prometheus:metric_data(options)
   local encode_u48 = resty_counter_lib.encode_u48
   local unpack_srecord = series_store_lib.unpack_srecord
 
-  sync_unsynced_meta(self)
+  if not self._flushing_deferred then
+    sync_unsynced_meta(self)
+  end
 
   local max_pos = store:get_max_pos()
   local grouped = {}
@@ -1731,10 +1747,15 @@ function Prometheus:metric_data(options)
       local series_list = grouped[mname]
       local m = self.registry[mname]
       if series_list and m then
-        if m._meta_synced ~= false then
+        local meta = store:get_metric_meta(mname)
+        if not meta and m._meta_synced ~= false and m.typ ~= TYPE_HISTOGRAM
+            and grouped_max_slot[mname] == 0 then
           store:put_metric_meta(m.name, m.typ, m.help, m.le_suffixes, true)
+          meta = m
         end
-        out_n = emit_metric_family(self, m, series_list, output, out_n)
+        if meta then
+          out_n = emit_metric_family(self, meta, series_list, output, out_n)
+        end
       end
     end
   end
@@ -1746,7 +1767,7 @@ function Prometheus:metric_data(options)
       local meta = store:get_metric_meta(mname)
       if meta then
         self.peer_meta_cache[mname] = meta
-      else
+      elseif grouped_max_slot[mname] == 0 then
         meta = self.peer_meta_cache[mname]
       end
       if meta then
@@ -1790,7 +1811,11 @@ function Prometheus:collect(options)
   ngx.print(self:metric_data(options))
 end
 
-function Prometheus:record_overflow(_)
+function Prometheus:record_overflow(metric_name, reason)
+  -- The configured watermark and cardinality cap are expected admission limits.
+  if reason ~= "metric_max_series_exceeded" and reason ~= ERR_MSG_LRU_EVICTION then
+    ngx.log(ngx.ERR, "Sending metric ", metric_name, " to __overflow__: ", reason)
+  end
   if self._counter then
     self._counter:incr(self.error_metric_name, 1)
   else

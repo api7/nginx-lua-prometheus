@@ -95,6 +95,16 @@ function SimpleDict:get_stale(k)
   return e.value, nil, e.expired ~= nil and e.expired < dict_now(self)
 end
 
+function SimpleDict:get_keys()
+  local keys = {}
+  for key in pairs(self.dict or {}) do
+    if self:get(key) ~= nil then
+      keys[#keys + 1] = key
+    end
+  end
+  return keys
+end
+
 function SimpleDict:delete(k)
   if self.dict then
     self.dict[k] = nil
@@ -175,6 +185,14 @@ end
 -- Global nginx object
 local Nginx = {}
 Nginx.__index = Nginx
+-- A deterministic hash for exercising both fingerprint matches and collisions.
+function Nginx.crc32_short(value)
+  local h = 5381
+  for i = 1, #value do
+    h = (h * 33 + value:byte(i)) % 4294967296
+  end
+  return h
+end
 Nginx.ERR = {}
 Nginx.WARN = {}
 Nginx.INFO = {}
@@ -475,6 +493,50 @@ function TestPrometheus.testErrorUnknownDict()
   luaunit.assertStrContains(perr, "does not seem to exist")
 end
 
+function TestPrometheus:testInfiniteGaugeSamples()
+  local g = self.p:gauge("extended_gauge", nil, {"side"})
+  g:set(math.huge, {"upper"})
+  g:inc(-math.huge, {"lower"})
+  local raw = table.concat(self.p:metric_data())
+  luaunit.assertStrContains(raw, 'extended_gauge{side="upper"} +Inf\n')
+  luaunit.assertStrContains(raw, 'extended_gauge{side="lower"} -Inf\n')
+  luaunit.assertStrContains(raw, "nginx_metric_errors_total 0\n")
+  luaunit.assertNil(self.p:gauge("bad_ttl", nil, nil, math.huge))
+end
+
+function TestPrometheus:testDirectoryOOMLogsOverflowWithoutDoubleCounting()
+  local p = require("prometheus").init("metrics", {on_full = "overflow"})
+  local c = p:counter("admission_failure", nil, {"k"})
+  local set = self.dict.safe_set
+  self.dict.safe_set = function(d, k, ...)
+    if k == '\255Dadmission_failure\0{k="lost"}' then
+      return nil, "no memory", false
+    end
+    return set(d, k, ...)
+  end
+  c:inc(7, {"lost"})
+  self.dict.safe_set = set
+  local samples = parse_samples(p)
+  luaunit.assertEquals(samples['admission_failure{k="__overflow__"}'], 7)
+  luaunit.assertNil(samples['admission_failure{k="lost"}'])
+  luaunit.assertEquals(samples.nginx_metric_errors_total, 1)
+  local logs = table.concat(ngx.logs or {}, "\n")
+  luaunit.assertStrContains(logs, "admission_failure")
+  luaunit.assertStrContains(logs, "no memory")
+end
+
+function TestPrometheus.testPolicyOverflowDoesNotLogStorageFailure()
+  local p = require("prometheus").init("metrics", {on_full = "overflow", max_series_per_metric = 2})
+  local c = p:counter("policy_overflow", nil, {"k"})
+  c:inc(1, {"first"})
+  ngx.logs = {}
+  c:inc(7, {"over_limit"})
+  local samples = parse_samples(p)
+  luaunit.assertEquals(samples['policy_overflow{k="__overflow__"}'], 7)
+  luaunit.assertEquals(samples.nginx_metric_errors_total, 1)
+  luaunit.assertEquals(ngx.logs, {})
+end
+
 function TestPrometheus:testErrorNoMemoryGaugeSet()
   local gauge3 = self.p:gauge("willnotfitk")
   self.counter1:inc(5)
@@ -667,6 +729,133 @@ function TestPrometheus:testBufferedCounterExpiry()
   luaunit.assertEquals(self.dict:get("pending_ttl"), 2.5)
   luaunit.assertEquals(self.dict:ttl("pending_ttl"), 0)
   luaunit.assertEquals(ngx.logs, nil)
+end
+
+function TestPrometheus:testRenewalFailurePreservesPendingCounter()
+  local d = self.dict
+  d.now_fn = function() return 50 end
+  local c = self.p:counter("renew_oom", "Counter with a live lease", nil, 2)
+  c:inc(10)
+  self.p._counter:sync()
+  c:inc(5)
+  local _, entry = next(c.lookup)
+  local lease = self.p.key_index.kp .. "L" .. entry.sid_bytes
+  d:expire(lease, 0.02)
+  local lock = self.p.key_index.lock_key
+  local failures = 0
+  function d.add(dict, k, ...)
+    if k == lock then
+      failures = failures + 1
+      return nil, "no memory"
+    end
+    return SimpleDict.add(dict, k, ...)
+  end
+  c:inc(3)
+  d.add = nil
+  luaunit.assertEquals(failures, 1)
+  luaunit.assertEquals(parse_samples(self.p).renew_oom, 15)
+end
+
+function TestPrometheus:testPermanentUpgradeDuringLeaseFlush()
+  local d = self.dict
+  local c = self.p:counter("upgrade_while_flushing", nil, nil, 60)
+  local peer = require("prometheus").init("metrics")
+  local permanent = peer:counter(c.name)
+  c:inc(5)
+  local _, entry = next(c.lookup)
+  local lease = self.p.key_index.kp .. "L" .. entry.sid_bytes
+  local upgraded = false
+  function d.get(dict, k)
+    if k == lease and not upgraded then
+      upgraded = true
+      permanent:inc(1)
+    end
+    return SimpleDict.get(dict, k)
+  end
+  self.p._counter:sync()
+  d.get = nil
+  luaunit.assertTrue(upgraded)
+  luaunit.assertEquals(parse_samples(self.p)[c.name], 6)
+end
+
+function TestPrometheus:testDeferredWaitRespectsBothLeaseDeadlines()
+  local d, p = self.dict, self.p
+  local t = 100
+  local saved_now, saved_phase, saved_sleep = ngx.now, ngx.get_phase, ngx.sleep
+  ngx.now = function() return t end
+  d.now_fn = ngx.now
+  local ordinary = p:counter("already_buffered", nil, nil, 1)
+  local deferred = p:counter("expires_during_replay", nil, nil, 0.025)
+  ordinary:inc(5)
+  t = 100.98
+  local lock = p.key_index.lock_key
+  d:set(lock, "other")
+  ngx.get_phase = function() return "log" end
+  deferred:inc(3)
+  ngx.get_phase = function() return "timer" end
+  local waited = false
+  ngx.sleep = function()
+    waited = true
+    t = 101.013
+    d:delete(lock)
+  end
+  p._counter:sync()
+  local samples = parse_samples(p)
+  ngx.now, ngx.get_phase, ngx.sleep = saved_now, saved_phase, saved_sleep
+  luaunit.assertTrue(waited)
+  luaunit.assertEquals(samples.already_buffered, 5)
+  luaunit.assertEquals(samples.expires_during_replay or 0, 0)
+end
+
+function TestPrometheus:testFullCallbackDuringDeferredFlushDoesNotWaitOnItself()
+  local d = self.dict
+  local p
+  local callback_count = 0
+  p = require("prometheus").init("metrics", {on_full_callback = function()
+    callback_count = callback_count + 1
+    if callback_count == 1 then
+      p:metric_data()
+    end
+  end})
+  local saved_phase, saved_sleep = ngx.get_phase, ngx.sleep
+  local lock = p.key_index.lock_key
+  d:set(lock, "other")
+  ngx.get_phase = function() return "log" end
+  local c = p:counter("reentrant_callback")
+  d:delete(lock)
+  function d.safe_set(dict, k, ...)
+    if k == p.key_index.kp .. "M" .. c.name then
+      return nil, "no memory"
+    end
+    return SimpleDict.safe_set(dict, k, ...)
+  end
+  local waits = 0
+  ngx.get_phase = function() return "timer" end
+  ngx.sleep = function() waits = waits + 1 end
+  p._counter:sync()
+  ngx.get_phase, ngx.sleep = saved_phase, saved_sleep
+  luaunit.assertEquals(callback_count, 1)
+  luaunit.assertEquals(waits, 0)
+end
+
+function TestPrometheus:testExpiredDeferredBatchIsNotExtendedByNewIncrement()
+  local d, p = self.dict, self.p
+  local t = 100
+  local saved_now, saved_phase = ngx.now, ngx.get_phase
+  ngx.now = function() return t end
+  d.now_fn = ngx.now
+  local c = p:counter("deferred_generations", nil, nil, 1)
+  local lock = p.key_index.lock_key
+  d:set(lock, "other")
+  ngx.get_phase = function() return "log" end
+  c:inc(10)
+  t = 102
+  c:inc(2)
+  d:delete(lock)
+  ngx.get_phase = function() return "timer" end
+  local samples = parse_samples(p)
+  ngx.now, ngx.get_phase = saved_now, saved_phase
+  luaunit.assertEquals(samples.deferred_generations, 2)
 end
 
 function TestPrometheus:testBufferedMetricsAcrossSyncs()
@@ -1391,6 +1580,194 @@ function TestPrometheus:testControlKeyEvictionRecovery()
   luaunit.assertEquals(s['ctl_c{k="s3"}'], 5)
 end
 
+function TestPrometheus:testRetiredSeriesIdAfterAllocatorEviction()
+  local c = self.p:counter("retired_c", "Retired counter", {"k"})
+  c:inc(7, {"old"})
+  local index = self.p.key_index
+  local sid = self.dict:get(index.kp .. 'Dretired_c\0{k="old"}')
+  luaunit.assertNotNil(sid)
+  luaunit.assertNil(index:remove_series("retired_c", '{k="old"}'))
+  self.dict:delete(index.next_sid_key)
+  local peer = require("prometheus").init("metrics")
+  peer:counter("retired_c", "Retired counter", {"k"}):inc(3, {"new"})
+  luaunit.assertEquals(parse_samples(peer)['retired_c{k="new"}'], 3)
+  luaunit.assertTrue(self.dict:get(index.kp .. 'Dretired_c\0{k="new"}') > sid)
+
+  self.dict:delete(index.next_sid_key)
+  self.dict:delete(index.sid_checkpoint_key)
+  local fresh = require("prometheus").init("metrics")
+  local counter = fresh:counter("retired_c", "Retired counter", {"k"})
+  counter:inc(4, {"unknown"})
+  luaunit.assertNil(parse_samples(fresh)['retired_c{k="unknown"}'])
+  luaunit.assertEquals(parse_samples(fresh)['retired_c{k="new"}'], 3)
+
+  -- A missing schema marker must not turn surviving series into a fresh namespace.
+  for _, key in ipairs({index.schema_key, index.max_pos_key, index.pos_checkpoint_key, index.del_ver_key}) do
+    self.dict:delete(key)
+  end
+  local rebuilt = require("prometheus").init("metrics")
+  rebuilt:counter("retired_c", "Retired counter", {"k"}):inc(4, {"unknown"})
+  local samples = parse_samples(rebuilt)
+  luaunit.assertNil(samples['retired_c{k="unknown"}'])
+  luaunit.assertEquals(samples['retired_c{k="new"}'], 3)
+end
+
+function TestPrometheus:testNewPeerRecoversScanBoundAfterEviction()
+  local g = self.p:gauge("bounds_g", "Scan bound", {"k"})
+  g:set(1, {"first"})
+  g:set(2, {"last"})
+  g:del({"first"})
+  self.dict:delete(self.p.key_index.max_pos_key)
+  local peer = require("prometheus").init("metrics")
+  luaunit.assertEquals(parse_samples(peer)['bounds_g{k="last"}'], 2)
+  peer:gauge("bounds_g", "Scan bound", {"k"}):set(3, {"replacement"})
+  luaunit.assertEquals(parse_samples(peer)['bounds_g{k="last"}'], 2)
+  self.dict:delete(peer.key_index.max_pos_key)
+  self.dict:delete(peer.key_index.pos_checkpoint_key)
+  local fresh = require("prometheus").init("metrics")
+  luaunit.assertEquals(parse_samples(fresh)['bounds_g{k="last"}'], 2)
+  luaunit.assertNotNil(self.dict:get(peer.key_index.pos_checkpoint_key))
+end
+
+function TestPrometheus:testCountWriteFailureDoesNotPublishCappedSeries()
+  local p = require("prometheus").init("metrics", {max_series_per_metric = 1})
+  local g = p:gauge("capped_g", "Capped gauge", {"k"})
+  local d, index = self.dict, p.key_index
+  local incr = d.incr
+  local function reject_count(sd, k, ...)
+    if k == index.prefix .. "mcnt:capped_g" then
+      return nil, "no memory", false
+    end
+    return incr(sd, k, ...)
+  end
+  for attempt = 1, 2 do
+    d.incr = reject_count
+    g:set(attempt, {"rejected"})
+    d.incr = incr
+    g:set(attempt, {"accepted"})
+    local samples = parse_samples(p)
+    luaunit.assertNil(samples['capped_g{k="rejected"}'])
+    luaunit.assertEquals(samples['capped_g{k="accepted"}'], attempt)
+    d:delete(index.prefix .. "mcnt:capped_g")
+    g:set(5, {"overlimit"})
+    luaunit.assertNil(parse_samples(p)['capped_g{k="overlimit"}'])
+    g:del({"accepted"})
+  end
+  local uncapped = self.p:gauge("capped_g", "Capped gauge", {"k"})
+  uncapped:set(7, {"first"})
+  d.incr = reject_count
+  uncapped:set(8, {"second"})
+  d.incr = incr
+  g:set(9, {"third"})
+  local samples = parse_samples(p)
+  luaunit.assertEquals(samples['capped_g{k="first"}'], 7)
+  luaunit.assertEquals(samples['capped_g{k="second"}'], 8)
+  luaunit.assertNil(samples['capped_g{k="third"}'])
+end
+
+function TestPrometheus:testPositionScansIgnoreIncompleteSeries()
+  local index, d = self.p.key_index, self.dict
+  local reader = require("prometheus").init("metrics")
+  local saved = d.safe_set
+  local seen
+  d.safe_set = function(sd, key, ...)
+    if key == index.kp .. 'Dpublishing_c\0{k="x"}' then
+      seen = reader.key_index:list()
+      return nil, "no memory", false
+    end
+    return saved(sd, key, ...)
+  end
+  self.p:counter("publishing_c", "Publication", {"k"}):inc(1, {"x"})
+  d.safe_set = saved
+  luaunit.assertNotNil(seen)
+  luaunit.assertNil(find_idx(seen, 'publishing_c{k="x"}'))
+  luaunit.assertNil(parse_samples(reader)['publishing_c{k="x"}'])
+end
+
+function TestPrometheus:testPeerLookupPreservesLeaseDuringPublication()
+  local writer, d = self.p, self.dict
+  local peer = require("prometheus").init("metrics")
+  local c = writer:counter("publishing_ttl", nil, nil, 60)
+  local kp = writer.key_index.kp
+  local write = d.safe_set
+  local lease_key
+  function d.safe_set(dict, key, ...)
+    if key:sub(1, #kp + 1) == kp .. "S" then
+      lease_key = kp .. "L" .. key:sub(#kp + 2)
+      assert(dict:get(lease_key))
+      luaunit.assertNil(peer.key_index:lookup_sid(c.name, "", 0, 60, true))
+    end
+    return write(dict, key, ...)
+  end
+  c:inc(7)
+  d.safe_set = write
+  luaunit.assertNotNil(lease_key)
+  luaunit.assertNotNil(d:get(lease_key))
+  luaunit.assertEquals(parse_samples(peer).publishing_ttl, 7)
+end
+
+function TestPrometheus:testGaugeDeleteReadCountAndFingerprintCollisions()
+  local g = self.p:gauge("remove_me", "Remove", {"k"})
+  local d, prefix = self.dict, self.p.key_index.kp .. "Dremove_me\0"
+  local collision
+  local tag = ngx.crc32_short(prefix .. '{k="500"}') % 255
+  for i = 1, 1000 do
+    g:set(i, {tostring(i)})
+    if i ~= 500 and ngx.crc32_short(prefix .. '{k="' .. i .. '"}') % 255 == tag then
+      collision = i
+    end
+  end
+  luaunit.assertNotNil(collision)
+  local reads, get = 0, d.get
+  d.get = function(dict, key)
+    reads = reads + 1
+    return get(dict, key)
+  end
+  g:del({"500"})
+  d.get = get
+  luaunit.assertTrue(reads < 100, "single gauge delete performed " .. reads .. " reads")
+  local s = parse_samples(self.p)
+  luaunit.assertNil(s['remove_me{k="500"}'])
+  luaunit.assertEquals(s['remove_me{k="' .. collision .. '"}'], collision)
+end
+
+function TestPrometheus:testGaugeDeleteWithMissingOrFailedFingerprintBlock()
+  local g = self.p:gauge("hint_g", "Hint eviction", {"k"})
+  local index, d = self.p.key_index, self.dict
+  local encode = require("prometheus_resty_counter").encode_u48
+  local target = index.kp .. 'Dhint_g\0{k="x"}'
+  local block = index.kp .. "B" .. encode(0)
+  for _, failure in ipairs({false, true}) do
+    g:set(8, {"unused"})
+    g:set(1, {"x"})
+    local older = assert(d:get(target))
+    g:del({"unused"})
+    d:delete(target)
+    g.lookup = {}
+    g.lookup_cold = {}
+    g.lookup_size = 0
+    local write = d.safe_set
+    if failure then
+      d.safe_set = function(dict, key, ...)
+        if key == block then
+          return nil, "no memory"
+        end
+        return write(dict, key, ...)
+      end
+    else
+      d:delete(block)
+    end
+    g:set(2, {"x"}) -- reuses the freed position while the older S is still live
+    d.safe_set = write
+    local newer = assert(d:get(target))
+    luaunit.assertNotEquals(newer, older)
+    g:del({"x"})
+    luaunit.assertNil(d:get(index.kp .. "S" .. encode(older)))
+    luaunit.assertNil(d:get(index.kp .. "S" .. encode(newer)))
+    luaunit.assertEquals(index:stats().active_series, 0)
+  end
+end
+
 function TestPrometheus:testOversizedKeyRejectedWithoutThrow()
   local huge = string.rep("x", 70000)
   local c = self.p:counter("huge_c", "Huge", {"k"})
@@ -1457,6 +1834,119 @@ function TestPrometheus.testOverflowMonotonicUnderDirectInputAndWatermarkReset()
   c:inc(3, {"any"})
   luaunit.assertEquals(parse_samples(p)['ov_exp{k="__overflow__"}'], 3)
   ngx.shared.ov_mono_metrics = nil
+end
+
+function TestPrometheus:testHistogramUsesCommittedLayoutDuringReload()
+  local old = self.p:histogram("reload_h", "Reload", {"k"}, {1})
+  old:observe(5, {"before"})
+  self.p._counter:sync()
+  local peer = require("prometheus").init("metrics")
+  local add = self.dict.add
+  self.dict.add = function(dict, key, ...)
+    if key == peer.key_index.lock_key then
+      return nil, "no memory", false
+    end
+    return add(dict, key, ...)
+  end
+  local new = peer:histogram("reload_h", "Reload", {"k"}, {10})
+  local pending = parse_samples(peer)
+  self.dict.add = add
+  luaunit.assertFalse(new._meta_synced)
+  luaunit.assertEquals(pending['reload_h_bucket{k="before",le="1"}'], 0)
+  luaunit.assertEquals(pending['reload_h_bucket{k="before",le="+Inf"}'], 1)
+  luaunit.assertNil(pending['reload_h_bucket{k="before",le="10"}'])
+
+  -- A writer can register another old-layout SID after the first cleanup scan.
+  local remove = peer.key_index.remove_metric
+  peer.key_index.remove_metric = function(store, ...)
+    local err = remove(store, ...)
+    old:observe(5, {"during"})
+    luaunit.assertNotNil(self.dict:get('\255Dreload_h\0{k="during"}'))
+    self.dict:delete(store.next_sid_key)
+    return err
+  end
+  new:observe(5, {"after"})
+  peer.key_index.remove_metric = remove
+  luaunit.assertTrue(new._meta_synced)
+  old:observe(5, {"late"})
+  old:observe(5, {"after"})
+  luaunit.assertStrContains(table.concat(ngx.logs or {}, "\n"),
+    "Histogram bucket layout is no longer active for reload_h")
+  for _, inst in ipairs({self.p, peer}) do
+    local rows = parse_samples(inst)
+    luaunit.assertEquals(rows['reload_h_bucket{k="after",le="10"}'], 1)
+    luaunit.assertEquals(rows['reload_h_count{k="after"}'], 1)
+    luaunit.assertNil(rows['reload_h_count{k="before"}'])
+    luaunit.assertNil(rows['reload_h_count{k="during"}'])
+    luaunit.assertNil(rows['reload_h_count{k="late"}'])
+  end
+  local reader = require("prometheus").init("metrics")
+  luaunit.assertEquals(parse_samples(reader)['reload_h_count{k="after"}'], 1)
+  self.dict:delete(peer.key_index.kp .. "Mreload_h")
+  for _, inst in ipairs({reader, self.p, peer}) do
+    luaunit.assertNil(parse_samples(inst)['reload_h_count{k="after"}'])
+  end
+end
+
+function TestPrometheus:testRejectedHistogramWritePreservesActiveLease()
+  local original_now = ngx.now
+  local now = 100
+  ngx.now = function() return now end
+  self.dict.now_fn = ngx.now
+  local old_expiring = self.p:histogram("becomes_permanent", nil, nil, {1}, 1)
+  local old_permanent = self.p:histogram("becomes_expiring", nil, nil, {1})
+  local peer = require("prometheus").init("metrics")
+  local permanent = peer:histogram("becomes_permanent", nil, nil, {10})
+  local expiring = peer:histogram("becomes_expiring", nil, nil, {10}, 1)
+  permanent:observe(5)
+  expiring:observe(5)
+  peer._counter:sync()
+  old_expiring:observe(5)
+  old_permanent:observe(5)
+  now = 102
+  local samples = parse_samples(peer)
+  ngx.now = original_now
+  luaunit.assertEquals(samples.becomes_permanent_count, 1)
+  luaunit.assertNil(samples.becomes_expiring_count)
+end
+
+function TestPrometheus:testEvictedHistogramMetadataBeforeRegistration()
+  local h = self.p:histogram("layout_loss", "Histogram", {"k"}, {1})
+  h:observe(5, {"old"})
+  self.p._counter:sync()
+  local peer = require("prometheus").init("metrics")
+  self.dict:delete(self.p.key_index.kp .. "Mlayout_loss")
+  local replacement = peer:histogram("layout_loss", "Histogram", {"k"}, {10})
+  replacement:observe(5, {"new"})
+  h:observe(5, {"late"})
+  for _, instance in ipairs({self.p, peer}) do
+    local samples = parse_samples(instance)
+    luaunit.assertNil(samples['layout_loss_count{k="old"}'])
+    luaunit.assertNil(samples['layout_loss_count{k="late"}'])
+    luaunit.assertEquals(samples['layout_loss_bucket{k="new",le="10"}'], 1)
+    luaunit.assertEquals(samples['layout_loss_sum{k="new"}'], 5)
+  end
+end
+
+function TestPrometheus:testBusyHistogramLayoutChangeRetriesWithNewCutoff()
+  local old = self.p:histogram("busy_layout", "Histogram", nil, {1})
+  old:observe(5)
+  self.p._counter:sync()
+  local peer = require("prometheus").init("metrics")
+  local store = peer.key_index
+  local remove = store.remove_metric
+  store.remove_metric = function(index, ...)
+    local err = remove(index, ...)
+    -- Other families consume IDs while the unlocked position scan yields.
+    assert(self.dict:incr(index.next_sid_key, 1000))
+    return err
+  end
+  local new = peer:histogram("busy_layout", "Histogram", nil, {10})
+  store.remove_metric = remove
+  luaunit.assertFalse(new._meta_synced)
+  luaunit.assertEquals(store:get_metric_meta("busy_layout").le_suffixes[1], 'le="1"}')
+  new:observe(5)
+  luaunit.assertEquals(parse_samples(peer)['busy_layout_bucket{le="10"}'], 1)
 end
 
 function TestPrometheus:testExtremeBucketsReloadShapeAndDirectoryDedupe()
@@ -1735,9 +2225,15 @@ function TestPrometheus.testWatermarkFlushCooldownOverflowFilterAndKeyIndexDefau
   local c_exp = p:counter("wm_exp_c", "Expiring", {"k"}, 1)
   c_exp:inc(1, {"live"})
   d.free_bytes = 100 -- below 10% watermark while v2_has_expiring is true
+  local real_now = ngx.now
+  local now = real_now()
+  ngx.now = function() return now end
+  d.now_fn = ngx.now
   for i = 1, 50 do
     c_exp:inc(1, {"flood_" .. i})
   end
+  ngx.now = real_now
+  d.now_fn = nil
   luaunit.assertEquals(flushes, 0)
   luaunit.assertEquals(reclaim_scans, 1)
 
@@ -2410,6 +2906,13 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
 
   for _, inst in ipairs({p, peer}) do
     local s = parse_samples(inst)
+    local bucket_lines = 0
+    for name in pairs(s) do
+      if name:match("^inf_only_h_bucket{") or name:match("^inf_lbl_h_bucket{") then
+        bucket_lines = bucket_lines + 1
+      end
+    end
+    luaunit.assertEquals(bucket_lines, 2)
     luaunit.assertEquals(s['inf_only_h_bucket{le="+Inf"}'], 1)
     luaunit.assertEquals(s["inf_only_h_count"], 1)
     luaunit.assertEquals(s["inf_only_h_sum"], 2.5)
@@ -2667,6 +3170,8 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   -- Default acquire_lock(self) without timeout_sec in init_worker (e.g. ensure_overflow_entry)
   -- also waits > 8 contended tries when ngx.update_time is available
   local ov_lock_tries = 0
+  -- Pre-publish the descriptor so only overflow series admission needs the lock.
+  assert(pi.key_index:put_metric_meta("init_ov_c", 1, "Init ov", nil, false))
   di.add = function(sd, k, v, exp)
     if k == "__ngx_prom__v2_idx_lock" then
       ov_lock_tries = ov_lock_tries + 1
@@ -2839,12 +3344,38 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   luaunit.assertEquals(def_s3['def_exp_c{k="expired_cached"}'], 7)
   luaunit.assertEquals(def_s3["nginx_metric_errors_total"], 0)
 
-  -- Lazy gauge and counter slot OOM/eviction invoke on_full_callback
-  g_def:set(1, {"willnotfit"})
-  luaunit.assertEquals(def_full_cbs, 1)
-  c_def_exp:inc(1, {"willnotfit"})
-  p_def._counter:sync()
-  luaunit.assertTrue(def_full_cbs >= 2)
+  -- Seed both series before faulting only the value writes.
+  do
+    g_def:set(4, {"slot"})
+    c_def_exp:inc(2, {"slot"})
+    p_def._counter:sync()
+    local function value_key(name)
+      local kp = p_def.key_index.kp
+      local sid = assert(d_def:get(kp .. "D" .. name .. '\0{k="slot"}'))
+      return kp .. "V" .. require("prometheus_resty_counter").encode_u48(sid) .. "\0"
+    end
+    local gv, cv = value_key(g_def.name), value_key(c_def_exp.name)
+    local before = def_full_cbs
+    function d_def:safe_set(k, ...)
+      if k == gv then return nil, "no memory" end
+      return SimpleDict.safe_set(self, k, ...)
+    end
+    g_def:set(8, {"slot"})
+    d_def.safe_set = nil
+    luaunit.assertEquals(def_full_cbs, before + 1)
+    luaunit.assertEquals(d_def:get(gv), 4)
+
+    function d_def:incr(k, ...)
+      if k == cv then return nil, "no memory" end
+      return SimpleDict.incr(self, k, ...)
+    end
+    c_def_exp:inc(5, {"slot"})
+    luaunit.assertEquals(def_full_cbs, before + 1)
+    luaunit.assertFalse(p_def._counter:sync())
+    d_def.incr = nil
+    luaunit.assertEquals(def_full_cbs, before + 2)
+    luaunit.assertEquals(d_def:get(cv), 2)
+  end
   ngx.logs = nil
 
   -- Non-yieldable sync() leaves _deferred intact for yieldable timer sync(),

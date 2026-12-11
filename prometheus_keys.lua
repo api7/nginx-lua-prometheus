@@ -40,6 +40,8 @@ local MAX_SHDICT_KEY_LEN = 65535
 local MAX_EXPTIME = 4294967296
 local NON_YIELD_LOCK_ATTEMPTS = 8
 local RECLAIM_LOCK_BATCH_SIZE = 32
+local FINGERPRINT_BLOCK_SIZE = 64
+local UNKNOWN_FINGERPRINTS = string.rep("\0", FINGERPRINT_BLOCK_SIZE)
 SeriesStore.REMOVE_EXPIRED_KEYS_YIELD_EVERY = REMOVE_EXPIRED_KEYS_YIELD_EVERY
 
 local lock_seq = 0
@@ -298,10 +300,86 @@ end
 SeriesStore.pack_srecord = pack_srecord
 SeriesStore.unpack_srecord = unpack_srecord
 
+function SeriesStore.pack_bucket_layout(suffixes)
+  local count = suffixes and #suffixes or 0
+  local parts = {string_char(count)}
+  for i = 1, count do
+    parts[i + 1] = encode_u16(#suffixes[i]) .. suffixes[i]
+  end
+  return table.concat(parts)
+end
+
+function SeriesStore:histogram_layout_error(name, layout)
+  if layout then
+    local raw = self.dict:get(self.kp .. "M" .. name)
+    if not raw or #raw < 5 or string_byte(raw) ~= 0x4
+        or string_sub(raw, 5 + decode_u16(raw, 3)) ~= layout then
+      return "Histogram bucket layout is no longer active for " .. name
+    end
+  end
+end
+
+local function last_issued_sid(self)
+  return self.dict:get(self.next_sid_key) or self.dict:get(self.sid_checkpoint_key)
+end
+
+local delete_series_locked
+local initialize_schema_locked
+
+local function matches_removal(self, sb, record, name, preserve_empty)
+  local _, max_slot, _, family = unpack_srecord(record)
+  -- Legacy KeyIndex:add can reserve a SID before the histogram is declared.
+  -- It has neither bucket slots nor a value to invalidate on layout recovery.
+  return family == name and (not preserve_empty or max_slot > 0
+    or self.dict:get(self.kp .. "V" .. sb .. SLOT_BYTES[0]) ~= nil)
+end
+
+-- Called only on a layout change. A draining worker can create more old-layout
+-- SIDs while the position scan yields. Close that gap under the publication lock.
+local function finish_shape_cleanup(self, name, previous, cutoff)
+  local mkey = self.kp .. "M" .. name
+  local token, err, forced = acquire_lock(self, 2)
+  if not token then
+    return nil, err, forced
+  end
+  local latest = last_issued_sid(self)
+  if self.dict:get(mkey) ~= previous then
+    err = "metric metadata changed during cleanup"
+  elseif not latest or latest < cutoff then
+    err = "missing series ID high-water mark"
+  elseif latest - cutoff > RECLAIM_LOCK_BATCH_SIZE then
+    -- Retry against a fresh position snapshot instead of chasing unbounded
+    -- SID allocations by unrelated families.
+    err = "too many new series during metric layout change"
+  end
+  if err then
+    release_lock(self, token)
+    return nil, err, forced
+  end
+  local removed = false
+  for sid = cutoff + 1, latest do
+    local sb = encode_u48(sid)
+    local record = self.dict:get(self.kp .. "S" .. sb)
+    if record and matches_removal(self, sb, record, name, previous == nil) then
+      local _, evicted = delete_series_locked(self, sid, sb, record)
+      forced = forced or evicted
+      removed = true
+    end
+  end
+  if removed then
+    local _, verr, evicted = bump_del_ver(self)
+    forced = forced or evicted
+    if verr then
+      release_lock(self, token)
+      return nil, verr, forced
+    end
+  end
+  return token, nil, forced
+end
+
 -- Packs/unpacks shared metric family metadata ("<kp>M<metric_name>") so peer
 -- Prometheus instances sharing a dict can render metrics they did not register.
-function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_only,
-                                     max_cutoff_sid)
+function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_only)
   local dict = self.dict
   local mkey = self.kp .. "M" .. metric_name
   if #mkey > MAX_SHDICT_KEY_LEN
@@ -333,17 +411,10 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     hstr = string_sub(hstr, 1, cut)
   end
   local bcnt = le_suffixes and #le_suffixes or 0
-  local buf = string_char(typ, has_help) .. encode_u16(#hstr) .. hstr .. string_char(bcnt)
-  for i = 1, bcnt do
-    local s = le_suffixes[i]
-    buf = buf .. encode_u16(#s) .. s
-  end
+  local buf = string_char(typ, has_help) .. encode_u16(#hstr) .. hstr
+    .. SeriesStore.pack_bucket_layout(le_suffixes)
   if existing == buf then
     return true
-  end
-  local fallback_cutoff = max_cutoff_sid
-  if fallback_cutoff == nil then
-    fallback_cutoff = math_max(dict:get(self.next_sid_key) or 0, self.known_next_sid)
   end
   local function report_meta_capacity(f, err_str, count_err)
     if not warm_only and (f or err_str == "no memory") then
@@ -359,10 +430,18 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     if not warm_only and lerr == "no memory" then
       log_ctl_write("metric metadata lock", false, lerr, false)
       report_meta_capacity(false, lerr, false)
-      return false, fallback_cutoff, "no memory"
+      return false, nil, "no memory"
     end
-    return false, fallback_cutoff,
+    return false, nil,
       "Failed to acquire series index lock: " .. tostring(lerr)
+  end
+  if self.schema_pending then
+    local ok, err = initialize_schema_locked(self, locked)
+    if not ok then
+      release_lock(self, locked)
+      return false, nil, err
+    end
+    self.schema_pending = false
   end
   existing = dict:get(mkey)
   if existing == buf then
@@ -370,8 +449,10 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     report_meta_capacity(f_lock, nil, f_lock)
     return true
   end
-  local wipe_old = false
-  local cutoff_sid = fallback_cutoff
+  -- An evicted descriptor can leave old histogram slots in the directory.
+  -- Their bounds cannot be inferred from their number, even when it matches.
+  local wipe_old = existing == nil and typ == 0x4 and self:get_max_pos(true) > 0
+  local cutoff_sid
   if existing ~= nil then
     local old = self:get_metric_meta(metric_name)
     local shape_changed = (not old) or (old.typ ~= typ) or (old.bucket_count ~= bcnt)
@@ -383,11 +464,13 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
         end
       end
     end
-    if shape_changed then
-      wipe_old = true
-      if max_cutoff_sid == nil then
-        cutoff_sid = math_max(dict:get(self.next_sid_key) or 0, self.known_next_sid)
-      end
+    wipe_old = shape_changed
+  end
+  if wipe_old then
+    cutoff_sid = last_issued_sid(self)
+    if not cutoff_sid then
+      release_lock(self, locked)
+      return false, nil, "missing series ID high-water mark"
     end
   end
   if not wipe_old then
@@ -411,22 +494,19 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
 
   release_lock(self, locked)
   report_meta_capacity(f_lock, nil, f_lock)
-  local rerr = self:remove_metric(metric_name, cutoff_sid, 2)
+  local rerr = self:remove_metric(metric_name, cutoff_sid, 2, nil, existing == nil)
   if rerr then
     ngx.log(ngx.ERR, "failed to clean old series on metric shape change for " ..
       metric_name .. ": " .. tostring(rerr))
     return false, cutoff_sid, tostring(rerr)
   end
-  local locked2, lerr2, f_lock2 = acquire_lock(self, 2)
+  local locked2, lerr2, f_lock2 = finish_shape_cleanup(self, metric_name, existing, cutoff_sid)
   if not locked2 then
-    ngx.log(ngx.ERR, "failed to acquire lock to update metric metadata for " ..
-      metric_name .. ": " .. tostring(lerr2))
-    if lerr2 == "no memory" then
-      report_meta_capacity(false, lerr2, false)
-      return false, cutoff_sid, "no memory"
-    end
-    return false, cutoff_sid,
-      "Failed to acquire series index lock: " .. tostring(lerr2)
+    ngx.log(ngx.ERR, "failed to finish metric shape change for ", metric_name, ": ", tostring(lerr2))
+    report_meta_capacity(f_lock2, lerr2, false)
+    local err = lerr2 == "lock timeout" and "Failed to acquire series index lock: lock timeout"
+      or lerr2
+    return false, cutoff_sid, err
   end
   local wrote_meta, meta_err, meta_f = set_fn(dict, mkey, buf)
   release_lock(self, locked2)
@@ -484,6 +564,61 @@ function SeriesStore:start_timer()
   end
 end
 
+-- A contended startup retries this on its first locked allocation. Seed zero only
+-- when creating a namespace; an established namespace may have live worker buffers.
+function initialize_schema_locked(self, token)
+  local dict, prefix = self.dict, self.prefix
+  if dict:get(self.schema_key) == 2 then
+    return true
+  end
+  local is_v2 = dict:get(self.next_sid_key) or dict:get(self.sid_checkpoint_key)
+    or dict:get(self.max_pos_key) or dict:get(self.pos_checkpoint_key) or dict:get(self.del_ver_key)
+  if not is_v2 then
+    -- Control keys can disappear before the directory or its value slots.
+    for _, key in ipairs(dict:get_keys(0)) do
+      if string_sub(key, 1, #self.kp) == self.kp then
+        is_v2 = true
+        break
+      end
+    end
+  end
+  if not is_v2 then
+    local has_v1 = dict:get(prefix .. "key_count") or dict:get(prefix .. "generation")
+      or dict:get(prefix .. "delete_count") or dict:get(prefix .. "key_1")
+    if has_v1 and dict.flush_all then
+      dict:flush_all()
+      local held, err, forced = dict:add(self.lock_key, token, 5)
+      if not held then
+        self._lock_token = nil
+        if err ~= "exists" then
+          ngx.log(ngx.ERR, "failed to re-assert v2 schema lock: ", tostring(err))
+        end
+        return nil, err
+      end
+      if forced then
+        ngx.log(ngx.ERR, "re-asserting v2 schema lock in shdict caused lru eviction")
+      end
+      if dict.flush_expired then
+        dict:flush_expired()
+      end
+    end
+    local ok, err = dict:safe_set(self.next_sid_key, 0)
+    if not ok then
+      log_ctl_write("next_sid", ok, err)
+      return nil, err
+    end
+    -- A newly initialized directory has no positions to discover.
+    local pok, perr, pf = dict:safe_add(self.max_pos_key, 0)
+    if not pok and perr ~= "exists" then
+      log_ctl_write("max_pos", pok, perr, pf)
+      return nil, perr
+    end
+  end
+  local ok, err, forced = dict:set(self.schema_key, 2)
+  log_ctl_write("v2 schema_ver", ok, err, forced)
+  return ok, err
+end
+
 function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
                          auto_flush_expired, watermark_free_ratio, on_full_callback,
                          error_metric_name, full_err_msg)
@@ -501,7 +636,9 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
   self.schema_key = prefix .. "schema_ver"
   self.lock_key = prefix .. "v2_idx_lock"
   self.next_sid_key = prefix .. "v2_next_sid"
+  self.sid_checkpoint_key = prefix .. "v2_sid_checkpoint"
   self.max_pos_key = prefix .. "v2_max_pos"
+  self.pos_checkpoint_key = prefix .. "v2_pos_checkpoint"
   self.free_top_key = prefix .. "v2_free_top"
   self.active_cnt_key = prefix .. "v2_active_series"
   self.has_exp_key = prefix .. "v2_has_expiring"
@@ -535,51 +672,17 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
     self.watermark_bytes = 0
   end
 
-  -- Defensive cleanup if initialized on a reused v1 shared_dict (in-place v1->v2
-  -- hot reload is unsupported; flushes stale v1 entries and conditionally
-  -- re-acquires lock_key because flush_all() expires every entry).
   if shared_dict:get(self.schema_key) ~= 2 then
     local locked, lerr = acquire_lock(self, 2)
     if locked then
-      if shared_dict:get(self.schema_key) ~= 2 then
-        local is_v2 = shared_dict:get(self.next_sid_key) ~= nil
-          or shared_dict:get(self.max_pos_key) ~= nil
-        local has_v1 = shared_dict:get(prefix .. "key_count") ~= nil
-          or shared_dict:get(prefix .. "generation") ~= nil
-          or shared_dict:get(prefix .. "delete_count") ~= nil
-          or shared_dict:get(prefix .. "key_1") ~= nil
-        if not is_v2 and has_v1 and shared_dict.flush_all then
-          shared_dict:flush_all()
-          local ok_l, lset_err, lf = shared_dict:add(self.lock_key, locked, 5)
-          if ok_l then
-            if lf then
-              ngx.log(ngx.ERR, "re-asserting v2 schema lock in shdict caused lru eviction")
-            end
-            local ok_sc, sc_err, scf = shared_dict:set(self.schema_key, 2)
-            log_ctl_write("v2 schema_ver", ok_sc, sc_err, scf)
-            if shared_dict.flush_expired then
-              shared_dict:flush_expired()
-            end
-          else
-            self._lock_token = nil
-            locked = nil
-            if lset_err ~= "exists" then
-              ngx.log(ngx.ERR, "failed to re-assert v2 schema lock: ", tostring(lset_err))
-            end
-          end
-        else
-          local ok_sc, sc_err, scf = shared_dict:set(self.schema_key, 2)
-          log_ctl_write("v2 schema_ver", ok_sc, sc_err, scf)
-        end
-      end
-      if locked then
-        release_lock(self, locked)
-      end
+      initialize_schema_locked(self, locked)
+      release_lock(self, locked)
     elseif shared_dict:get(self.schema_key) ~= 2 then
       ngx.log(ngx.ERR, "failed to acquire lock for v2 schema init: ", tostring(lerr))
     end
   end
-  if shared_dict.safe_add then
+  self.schema_pending = shared_dict:get(self.schema_key) ~= 2
+  if not self.schema_pending and shared_dict.safe_add then
     if shared_dict:get(self.del_ver_key) == nil then
       local init_dv = math_floor((ngx.now and ngx.now() or 1) * 1000)
       shared_dict:safe_add(self.del_ver_key, init_dv)
@@ -596,7 +699,8 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
       end
     end
   end
-  self.known_next_sid = shared_dict:get(self.next_sid_key) or 0
+  self.known_next_sid = shared_dict:get(self.next_sid_key)
+    or shared_dict:get(self.sid_checkpoint_key) or 0
   self.known_max_pos = shared_dict:get(self.max_pos_key) or 0
   self.known_del_ver = shared_dict:get(self.del_ver_key) or 0
   self.has_expiring_entries = (shared_dict:get(self.has_exp_key) == true)
@@ -612,9 +716,34 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
   return self
 end
 
--- Reads max_pos without mutating shdict unlocked (repairs happen under idx_lock).
-function SeriesStore:get_max_pos()
-  local mp = self.dict:get(self.max_pos_key) or 0
+function SeriesStore:get_max_pos(locked)
+  local dict = self.dict
+  local mp = dict:get(self.max_pos_key) or dict:get(self.pos_checkpoint_key)
+  if not mp then
+    local token
+    if not locked then
+      token = acquire_lock(self)
+    end
+    mp = dict:get(self.max_pos_key) or dict:get(self.pos_checkpoint_key)
+    if not mp then
+      mp = self.known_max_pos
+      if dict:get(self.next_sid_key) ~= 0 then
+        local prefix = self.kp .. "P"
+        for _, key in ipairs(dict:get_keys(0)) do
+          if #key == #prefix + 6 and string_sub(key, 1, #prefix) == prefix then
+            mp = math_max(mp, decode_u48(key, #prefix + 1))
+          end
+        end
+      end
+      if (locked or token) and not self.schema_pending then
+        local ok, err = dict:safe_set(self.pos_checkpoint_key, mp)
+        log_ctl_write("position checkpoint", ok, err)
+      end
+    end
+    if token then
+      release_lock(self, token)
+    end
+  end
   if mp < self.known_max_pos then
     return self.known_max_pos
   end
@@ -648,7 +777,7 @@ local function release_series_pos_and_counts_locked(self, sid, pos, metric_name,
         any_forcible = any_forcible or (f_rb == true)
         log_ctl_write("free_top", rb_top ~= nil and rb_err == nil, rb_err, f_rb)
         if pos == dict:get(self.max_pos_key) then
-          local np, np_err, f_np = dict:incr(self.max_pos_key, -1, 0)
+          local np, np_err, f_np = dict:incr(self.max_pos_key, -1)
           any_forcible = any_forcible or (f_np == true)
           log_ctl_write("max_pos", np ~= nil and np_err == nil, np_err, f_np)
           if np and np < self.known_max_pos then
@@ -671,7 +800,11 @@ local function release_series_pos_and_counts_locked(self, sid, pos, metric_name,
   end
   local mcnt_key = self.prefix .. "mcnt:" .. metric_name
   if #mcnt_key <= MAX_SHDICT_KEY_LEN then
-    local mc, mc_err, f_mc = dict:incr(mcnt_key, -1, 0)
+    local mc, mc_err, f_mc = dict:incr(mcnt_key, -1)
+    if not mc and mc_err == "not found" then
+      -- The next capped registration will recount the surviving records.
+      return any_forcible
+    end
     any_forcible = any_forcible or (f_mc == true)
     log_ctl_write("metric series counter", mc ~= nil and mc_err == nil, mc_err, f_mc)
     if mc and mc < 0 then
@@ -684,7 +817,7 @@ local function release_series_pos_and_counts_locked(self, sid, pos, metric_name,
 end
 
 -- Internal helper: must be called while holding idx_lock.
-local function delete_series_locked(self, sid, sid_bytes, sval)
+function delete_series_locked(self, sid, sid_bytes, sval)
   local dict = self.dict
   local kp = self.kp
   local pos, max_slot, _, metric_name, label_suffix = unpack_srecord(sval)
@@ -709,8 +842,15 @@ end
 
 local function alloc_monotonic_sid_locked(self)
   local dict = self.dict
-  local kp = self.kp
-  local new_sid, sid_err, forcible = dict:incr(self.next_sid_key, 1, 0)
+  if self.schema_pending then
+    local ok, err = initialize_schema_locked(self, self._lock_token)
+    if not ok then
+      return nil, err
+    end
+    self.schema_pending = false
+  end
+  local checkpoint = dict:get(self.sid_checkpoint_key)
+  local new_sid, sid_err, forcible = dict:incr(self.next_sid_key, 1, checkpoint)
   if not new_sid or sid_err then
     if forcible then
       log_ctl_write("next_sid", true, nil, true)
@@ -720,8 +860,9 @@ local function alloc_monotonic_sid_locked(self)
     end
     return nil, "Unexpected error allocating sid: " .. tostring(sid_err), forcible
   end
-  if new_sid <= self.known_next_sid then
-    local repaired_sid = self.known_next_sid + 1
+  local floor = math_max(self.known_next_sid, checkpoint or 0)
+  if new_sid <= floor then
+    local repaired_sid = floor + 1
     local ok_s, serr, sf = dict:set(self.next_sid_key, repaired_sid)
     forcible = forcible or sf
     if not ok_s then
@@ -735,27 +876,13 @@ local function alloc_monotonic_sid_locked(self)
     end
     new_sid = repaired_sid
   end
-  local sid_repairs = 0
-  while dict:get(kp .. "S" .. encode_u48(new_sid)) ~= nil do
-    sid_repairs = sid_repairs + 1
-    if sid_repairs >= MAX_COUNTER_REPAIRS then
-      if forcible then
-        log_ctl_write("next_sid", true, nil, true)
-      end
-      return nil, "max_repairs_exceeded", forcible
-    end
-    local sf2
-    new_sid, sid_err, sf2 = dict:incr(self.next_sid_key, 1, new_sid)
-    forcible = forcible or sf2
-    if not new_sid or sid_err then
-      if forcible then
-        log_ctl_write("next_sid", true, nil, true)
-      end
-      if sid_err == "no memory" then
-        return nil, "no memory", forcible
-      end
-      return nil, "Unexpected error repairing sid: " .. tostring(sid_err), forcible
-    end
+  -- The worker's packed sid * 256 + slot must remain an exact Lua number.
+  if new_sid >= 2 ^ 45 then
+    return nil, "Series ID space exhausted", forcible
+  end
+  local saved, save_err = dict:safe_set(self.sid_checkpoint_key, new_sid)
+  if not saved then
+    return nil, save_err, forcible
   end
   if forcible then
     log_ctl_write("next_sid", true, nil, true)
@@ -797,7 +924,7 @@ end
 -- Must be called while holding idx_lock.
 local function reclaim_expired_batch_locked(self, max_scan)
   local dict = self.dict
-  local max_pos = self:get_max_pos()
+  local max_pos = self:get_max_pos(true)
   if max_pos <= 0 then
     return 0
   end
@@ -918,6 +1045,54 @@ function SeriesStore:ensure_no_expiry(sid, sid_bytes, max_slot)
   return ok, err, rev, nsid, nsb
 end
 
+-- One byte per position narrows explicit deletion to possible matches. Zero
+-- means unknown, including positions created before this index was introduced.
+local function update_fingerprint(self, pos, dkey)
+  local dict = self.dict
+  local offset = (pos - 1) % FINGERPRINT_BLOCK_SIZE + 1
+  local block = self.kp .. "B" .. encode_u48(math_floor((pos - 1) / FINGERPRINT_BLOCK_SIZE))
+  local tags = dict:get(block) or UNKNOWN_FINGERPRINTS
+  local tag = ngx.crc32_short(dkey) % 255 + 1
+  if string_byte(tags, offset) ~= tag then
+    tags = string_sub(tags, 1, offset - 1) .. string_char(tag) .. string_sub(tags, offset + 1)
+    if not dict:safe_set(block, tags) then
+      -- A reused position must never keep the previous occupant's fingerprint.
+      dict:delete(block)
+    end
+  end
+end
+
+-- Readers follow either P or D to S. Publish S last so neither reader can
+-- consume a series that may still be rolled back.
+local function publish_series(self, sid, sid_bytes, pkey, dkey, sval, old_sid)
+  local dict = self.dict
+  local write = dict.safe_set or dict.set
+  local ok, err, forced = write(dict, pkey, sid)
+  if not ok then
+    return nil, err, forced
+  end
+  local dok, derr, df = write(dict, dkey, sid)
+  if dok then
+    update_fingerprint(self, decode_u48(sval), dkey)
+    local sok, serr, sf = write(dict, self.kp .. "S" .. sid_bytes, sval)
+    if sok then
+      return true, nil, forced or df or sf
+    end
+    dict:delete(dkey)
+    derr = serr
+    forced = forced or sf
+  end
+  if old_sid then
+    -- Keep the slot reserved for the caller's retry/cleanup of a revival.
+    local restored, rerr, rf = write(dict, pkey, old_sid)
+    log_ctl_write("series position rollback", restored, rerr, rf)
+    forced = forced or rf
+  else
+    dict:delete(pkey)
+  end
+  return nil, derr, forced or df
+end
+
 local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_slot,
                                             prealloc_slot0)
   local dict = self.dict
@@ -1015,8 +1190,7 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
     local new_sid, alloc_err, f_sid = alloc_monotonic_sid_locked(self)
     if not new_sid then
       local is_oom = (alloc_err == "no memory")
-      local msg = (alloc_err == "max_repairs_exceeded") and "lru eviction" or alloc_err
-      return nil, nil, msg, is_oom, f_sid
+      return nil, nil, alloc_err, is_oom, f_sid
     end
 
     local new_sid_bytes = encode_u48(new_sid)
@@ -1042,37 +1216,14 @@ local function renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_s
       return nil, nil, err_l or "lru eviction", (err_l == "no memory"), f_any
     end
 
-    local ok_s, err_s, f_s = set_fn(dict, kp .. "S" .. new_sid_bytes, new_sval)
-    f_any = f_any or (f_s == true)
-    if not ok_s then
+    local ok, err, forced = publish_series(self, new_sid, new_sid_bytes, pkey, dkey, new_sval, sid)
+    f_any = f_any or forced
+    if not ok then
       if do_prealloc then
         dict:delete(vkey0)
       end
       dict:delete(kp .. "L" .. new_sid_bytes)
-      return nil, nil, err_s or "lru eviction", (err_s == "no memory"), f_any
-    end
-
-    local ok_p, err_p, f_p = set_fn(dict, pkey, new_sid)
-    f_any = f_any or (f_p == true)
-    if not ok_p then
-      if do_prealloc then
-        dict:delete(vkey0)
-      end
-      dict:delete(kp .. "S" .. new_sid_bytes)
-      dict:delete(kp .. "L" .. new_sid_bytes)
-      return nil, nil, err_p or "lru eviction", (err_p == "no memory"), f_any
-    end
-
-    local ok_d, err_d, f_d = set_fn(dict, dkey, new_sid)
-    f_any = f_any or (f_d == true)
-    if not ok_d then
-      set_fn(dict, pkey, sid)
-      if do_prealloc then
-        dict:delete(vkey0)
-      end
-      dict:delete(kp .. "S" .. new_sid_bytes)
-      dict:delete(kp .. "L" .. new_sid_bytes)
-      return nil, nil, err_d or "lru eviction", (err_d == "no memory"), f_any
+      return nil, nil, err, (err == "no memory"), f_any
     end
 
     if f_any and not f_sid then
@@ -1131,13 +1282,13 @@ function SeriesStore:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot,
       can_fast_expire = (rem_ttl ~= nil and rem_ttl > 0.05)
     end
     if can_fast_expire then
+      -- D and L can be visible before the publisher commits S.
+      local sval = dict:get(kp .. "S" .. sid_bytes)
+      if sval == nil then
+        return false, "reclaimed", false, nil, nil
+      end
       local ok, err = dict:expire(lkey, exptime)
       if ok then
-        local sval = dict:get(kp .. "S" .. sid_bytes)
-        if sval == nil then
-          dict:delete(lkey)
-          return false, "reclaimed", false, nil, nil
-        end
         if (string_byte(sval, 7) or 0) >= (max_slot or 0) then
           return true, nil, false, sid, sid_bytes
         end
@@ -1165,24 +1316,18 @@ function SeriesStore:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot,
   return ok, err, revived, nsid, nsb
 end
 
--- Fast lock-free lookup for an already-registered series in shared_dict.
--- Returns: sid, sid_bytes, err_msg, revived
-function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
-                                prealloc_slot0)
-  local exp_err
-  exptime, exp_err = normalize_exptime(exptime)
-  if exp_err then
-    return nil, nil, exp_err, false
-  end
-  local dict = self.dict
-  local kp = self.kp
-  local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
-  if #self.prefix + 5 + #metric_name > MAX_SHDICT_KEY_LEN or #dkey > MAX_SHDICT_KEY_LEN then
-    return nil, nil, "Series key exceeds maximum 65535-byte shared_dict key length", false
-  end
-  local sid = dict:get(dkey)
+local function lookup_existing_sid(self, sid, metric_name, max_slot, exptime,
+                                   prealloc_slot0, bucket_layout)
   if not sid then
     return nil, nil, nil, false
+  end
+  -- Check the descriptor after reading D and before touching this SID's lease.
+  -- A later layout change retires this SID, so it cannot target its replacement.
+  if bucket_layout then
+    local layout_err = self:histogram_layout_error(metric_name, bucket_layout)
+    if layout_err then
+      return nil, nil, layout_err, false
+    end
   end
   local sid_bytes = encode_u48(sid)
   local revived = false
@@ -1216,9 +1361,53 @@ function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
   return sid, sid_bytes, warn_err, revived
 end
 
+-- Fast lookup for an already-registered series in shared_dict.
+function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
+                                prealloc_slot0, bucket_layout)
+  local exp_err
+  exptime, exp_err = normalize_exptime(exptime)
+  if exp_err then
+    return nil, nil, exp_err, false
+  end
+  local dkey = self.kp .. "D" .. metric_name .. "\0" .. label_suffix
+  if #self.prefix + 5 + #metric_name > MAX_SHDICT_KEY_LEN or #dkey > MAX_SHDICT_KEY_LEN then
+    return nil, nil, "Series key exceeds maximum 65535-byte shared_dict key length", false
+  end
+  return lookup_existing_sid(self, self.dict:get(dkey), metric_name, max_slot, exptime,
+                             prealloc_slot0, bucket_layout)
+end
+
+local function metric_count_locked(self, key, name)
+  local count = self.dict:get(key)
+  if count ~= nil then
+    return count
+  end
+  count = 0
+  local kp = self.kp
+  for pos = 1, self:get_max_pos(true) do
+    local sid = self.dict:get(kp .. "P" .. encode_u48(pos))
+    local sval = sid and self.dict:get(kp .. "S" .. encode_u48(sid))
+    if sval then
+      local _, _, _, mname = unpack_srecord(sval)
+      if mname == name then
+        count = count + 1
+      end
+    end
+  end
+  if count > 0 then
+    -- A full family may reject the current admission. Repair its count now
+    -- so later rejected requests do not repeatedly scan surviving records.
+    local ok, err, forced = self.dict:safe_add(key, count)
+    if not ok and err ~= "exists" then
+      log_ctl_write("restoring metric series counter", ok, err, forced)
+    end
+  end
+  return count
+end
+
 local function register_series_internal(self, metric_name, label_suffix, max_slot,
                                         exptime, err_msg_lru_eviction, max_series,
-                                        prealloc_slot0, bypass_watermark)
+                                        prealloc_slot0, bypass_watermark, bucket_layout)
   local dict = self.dict
   local kp = self.kp
   local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
@@ -1238,32 +1427,15 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     return lerr
   end
 
-  local sid = dict:get(dkey)
-  if sid then
-    local sid_bytes = encode_u48(sid)
-    if exptime and exptime > 0 then
-      self.has_expiring_entries = true
-      local ok, lerr, rev, nsid, nsb =
-        self:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot, prealloc_slot0)
-      if ok then
-        return nsid or sid, nsb or sid_bytes, format_warn(lerr, false), rev
-      end
-      if lerr ~= "reclaimed" then
-        return nil, nil, format_warn(lerr, true), false
-      end
-    else
-      local ok, lerr = self:ensure_no_expiry(sid, sid_bytes, max_slot)
-      if ok then
-        return sid, sid_bytes, format_warn(lerr, false), false
-      end
-      if lerr ~= "reclaimed" then
-        return nil, nil, format_warn(lerr, true), false
-      end
-    end
+  local existing, existing_bytes, lookup_err, revived = lookup_existing_sid(
+    self, dict:get(dkey), metric_name, max_slot, exptime, prealloc_slot0, bucket_layout)
+  if existing or lookup_err then
+    return existing, existing_bytes, format_warn(lookup_err, not existing), revived
   end
 
-  local function notify_full()
-    return report_eviction(self, full_err_msg)
+  local function notify_full(reason)
+    local msg = report_eviction(self, full_err_msg)
+    return reason and (msg .. ": " .. reason) or msg
   end
 
   -- Unlocked fast-path checks before contending on v2_idx_lock
@@ -1284,12 +1456,17 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
   local locked, lock_err, f_lock = acquire_lock(self)
   if not locked then
     if lock_err == "no memory" then
-      return nil, nil, notify_full()
+      return nil, nil, notify_full(lock_err)
     end
     return nil, nil, "Failed to acquire series index lock: " .. tostring(lock_err)
   end
+  local layout_err = self:histogram_layout_error(metric_name, bucket_layout)
+  if layout_err then
+    release_lock(self, locked)
+    return nil, nil, layout_err, false
+  end
 
-  sid = dict:get(dkey)
+  local sid = dict:get(dkey)
   if sid then
     local sid_bytes = encode_u48(sid)
     if exptime and exptime > 0 then
@@ -1320,15 +1497,17 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
   end
 
   local did_reclaim = false
+  local mcnt_key = self.prefix .. "mcnt:" .. metric_name
+  local cur_mcnt
   if max_series and max_series > 0 then
-    local cur_mcnt = dict:get(self.prefix .. "mcnt:" .. metric_name) or 0
+    cur_mcnt = metric_count_locked(self, mcnt_key, metric_name)
     if cur_mcnt >= max_series then
       local now = ngx.now and ngx.now() or 0
       if can_try_reclaim_expired(self, dict, now) then
         local _, rec_f = reclaim_expired_batch_locked(self, 1024)
         f_lock = f_lock or rec_f
         did_reclaim = true
-        cur_mcnt = dict:get(self.prefix .. "mcnt:" .. metric_name) or 0
+        cur_mcnt = metric_count_locked(self, mcnt_key, metric_name)
       end
       if cur_mcnt >= max_series then
         if did_reclaim then
@@ -1354,7 +1533,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     end
   end
 
-  -- Allocate strictly monotonic 48-bit sid with bounded repair if next_sid was evicted
+  -- Allocate the SID before reserving capacity. Failed admissions may leave gaps.
   local new_sid, sid_err, f1 = alloc_monotonic_sid_locked(self)
   if not new_sid and sid_err == "no memory" and not did_reclaim then
     local now_oom = ngx.now and ngx.now() or 0
@@ -1375,8 +1554,8 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
       arm_reclaim_cooldown(self, dict, ngx.now and ngx.now() or 0)
     end
     release_lock(self, locked)
-    if sid_err == "max_repairs_exceeded" or sid_err == "no memory" then
-      return nil, nil, notify_full()
+    if sid_err == "no memory" then
+      return nil, nil, notify_full(sid_err)
     end
     return nil, nil, sid_err
   end
@@ -1387,7 +1566,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
   local vkey0 = kp .. "V" .. sid_bytes .. SLOT_BYTES[0]
   local do_prealloc = prealloc_slot0 and ((max_slot and max_slot > 0) or dict.safe_set ~= nil)
   local pos, pos_from_max
-  local f2, f3, f4, f5, f6, f7 = false, false, false, false, false, false
+  local f2, f3, f4, f7 = false, false, false, false
 
   local function try_commit_pos_and_keys()
     pos = nil
@@ -1417,7 +1596,10 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
         return false, nil, true
       end
       local pos_err, f_pos
-      pos, pos_err, f_pos = dict:incr(self.max_pos_key, 1, 0)
+      pos, pos_err, f_pos = dict:incr(self.max_pos_key, 1)
+      if not pos and pos_err == "not found" then
+        pos, pos_err, f_pos = dict:incr(self.max_pos_key, 1, self:get_max_pos(true))
+      end
       f2 = f2 or f_pos
       if not pos or pos_err then
         return false, "Unexpected error allocating pos: " .. tostring(pos_err),
@@ -1455,9 +1637,17 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
 
     local function rollback_pos()
       if pos_from_max then
-        local rb_mp, rb_err, f_rb = dict:incr(self.max_pos_key, -1, 0)
+        local rb_mp, rb_err, f_rb = dict:incr(self.max_pos_key, -1)
         f2 = f2 or f_rb
         log_ctl_write("max_pos", rb_mp ~= nil and rb_err == nil, rb_err, f_rb)
+      end
+    end
+
+    if pos_from_max then
+      local saved, serr = safe_set(dict, self.pos_checkpoint_key, pos)
+      if not saved then
+        rollback_pos()
+        return false, serr, serr == "no memory"
       end
     end
 
@@ -1498,20 +1688,6 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
       self.has_expiring_entries = true
     end
 
-    local ok_s, err_s, f_s = safe_set(dict, kp .. "S" .. sid_bytes, sval)
-    f4 = f4 or f_s
-    if not ok_s then
-      if do_prealloc then
-        dict:delete(vkey0)
-      end
-      if has_exp then
-        dict:delete(kp .. "L" .. sid_bytes)
-      end
-      rollback_pos()
-      return false, "Unexpected error setting series record: " .. tostring(err_s),
-        (err_s == "no memory")
-    end
-
     if picked_free_top then
       local ok_ft, err_ft, f_ft = dict:set(self.free_top_key, picked_free_top - 1)
       f2 = f2 or f_ft
@@ -1519,7 +1695,6 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
         if do_prealloc then
           dict:delete(vkey0)
         end
-        dict:delete(kp .. "S" .. sid_bytes)
         if has_exp then
           dict:delete(kp .. "L" .. sid_bytes)
         end
@@ -1546,40 +1721,35 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
       end
     end
 
-    local ok_p, err_p, f_p = safe_set(dict, kp .. "P" .. pos_bytes, new_sid)
-    f6 = f6 or f_p
-    if not ok_p then
+    local ok, err, forced = publish_series(self, new_sid, sid_bytes, kp .. "P" .. pos_bytes,
+                                            dkey, sval)
+    f4 = f4 or forced
+    if not ok then
       if do_prealloc then
         dict:delete(vkey0)
       end
-      dict:delete(kp .. "S" .. sid_bytes)
       if has_exp then
         dict:delete(kp .. "L" .. sid_bytes)
       end
       restore_picked_or_max_pos()
-      return false, "Unexpected error setting series position: " .. tostring(err_p),
-        (err_p == "no memory")
-    end
-
-    local ok_d, err_d, f_d = safe_set(dict, dkey, new_sid)
-    f5 = f5 or f_d
-    if not ok_d then
-      dict:delete(kp .. "P" .. pos_bytes)
-      if do_prealloc then
-        dict:delete(vkey0)
-      end
-      dict:delete(kp .. "S" .. sid_bytes)
-      if has_exp then
-        dict:delete(kp .. "L" .. sid_bytes)
-      end
-      restore_picked_or_max_pos()
-      return false, "Unexpected error setting series lookup: " .. tostring(err_d),
-        (err_d == "no memory")
+      return false, "Unexpected error publishing series: " .. tostring(err), err == "no memory"
     end
 
     return true, nil, false
   end
 
+  local mc_val, mc_err, f_mc = dict:incr(mcnt_key, 1, cur_mcnt)
+  if not mc_val and cur_mcnt ~= nil then
+    log_ctl_write("metric series counter", false, mc_err, f_mc)
+    release_lock(self, locked)
+    return nil, nil, mc_err == "no memory" and notify_full(mc_err) or mc_err
+  elseif not mc_val and mc_err ~= "not found" then
+    -- An uncapped writer may proceed; force the next capped writer to recount.
+    log_ctl_write("metric series counter", false, mc_err, f_mc)
+    dict:delete(mcnt_key)
+  elseif f_mc then
+    log_ctl_write("metric series counter", true, nil, true)
+  end
   local committed, commit_err, is_oom = try_commit_pos_and_keys()
   if not committed and is_oom and not did_reclaim then
     local now_oom = ngx.now and ngx.now() or 0
@@ -1595,12 +1765,19 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     end
   end
   if not committed then
+    if mc_val then
+      local value, rerr, rf = dict:incr(mcnt_key, -1)
+      if not value then
+        dict:delete(mcnt_key)
+      end
+      log_ctl_write("metric series counter rollback", value ~= nil, rerr, rf)
+    end
     if is_oom and did_reclaim then
       arm_reclaim_cooldown(self, dict, ngx.now and ngx.now() or 0)
     end
     release_lock(self, locked)
     if is_oom then
-      return nil, nil, notify_full()
+      return nil, nil, notify_full(commit_err)
     end
     return nil, nil, commit_err
   end
@@ -1610,12 +1787,10 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
   end
   local ac_val, ac_err, f_ac = dict:incr(self.active_cnt_key, 1, 0)
   log_ctl_write("active_series counter", ac_val ~= nil and ac_err == nil, ac_err, f_ac)
-  local mc_val, mc_err, f_mc = dict:incr(self.prefix .. "mcnt:" .. metric_name, 1, 0)
-  log_ctl_write("metric series counter", mc_val ~= nil and mc_err == nil, mc_err, f_mc)
 
   release_lock(self, locked)
 
-  if f_lock or f1 or f2 or f3 or f4 or f5 or f6 or f7 or f_ac or f_mc then
+  if f_lock or f1 or f2 or f3 or f4 or f7 or f_ac or f_mc then
     local full_err = report_eviction(self, full_err_msg, err_suffix)
     return new_sid, sid_bytes, full_err, false
   end
@@ -1649,7 +1824,8 @@ function SeriesStore:add(key_or_spec, err_msg_lru_eviction, exptime)
       err_msg_lru_eviction,
       key_or_spec.max_series,
       key_or_spec.prealloc_slot0 ~= false,
-      key_or_spec.bypass_watermark == true
+      key_or_spec.bypass_watermark == true,
+      key_or_spec.bucket_layout
     )
     key_or_spec.sid = sid
     key_or_spec.sid_bytes = sid_bytes
@@ -1676,13 +1852,13 @@ end
 
 function SeriesStore:get_or_create(metric_name, label_suffix, max_slot, exptime,
                                    err_msg_lru_eviction, max_series, prealloc_slot0,
-                                   bypass_watermark)
+                                   bypass_watermark, bucket_layout)
   local sid, sid_bytes, lerr, revived =
-    self:lookup_sid(metric_name, label_suffix, max_slot, exptime, prealloc_slot0)
+    self:lookup_sid(metric_name, label_suffix, max_slot, exptime, prealloc_slot0, bucket_layout)
   if lerr then
     local full_err = lerr
     if lerr == "no memory" or lerr == "lru eviction" then
-      full_err = report_eviction(self, err_msg_lru_eviction)
+      full_err = report_eviction(self, err_msg_lru_eviction) .. ": " .. lerr
     end
     return sid, sid_bytes, full_err, revived
   end
@@ -1696,6 +1872,7 @@ function SeriesStore:get_or_create(metric_name, label_suffix, max_slot, exptime,
     max_series = max_series,
     prealloc_slot0 = prealloc_slot0,
     bypass_watermark = bypass_watermark,
+    bucket_layout = bucket_layout,
   }
   local err = self:add(spec, err_msg_lru_eviction, exptime)
   return spec.sid, spec.sid_bytes, err, spec.revived
@@ -1720,11 +1897,21 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
 
   local max_pos = self:get_max_pos()
   local can_yield = ngx.get_phase and can_yield_phases[ngx.get_phase()]
+  local target_tag = ngx.crc32_short(dkey) % 255 + 1
+  local tags
   for pos = 1, max_pos do
     if can_yield and pos % 200 == 0 then
       ngx.sleep(0)
     end
-    local psid = dict:get(kp .. "P" .. encode_u48(pos))
+    local offset = (pos - 1) % FINGERPRINT_BLOCK_SIZE + 1
+    if offset == 1 then
+      tags = dict:get(kp .. "B" .. encode_u48(math_floor((pos - 1) / FINGERPRINT_BLOCK_SIZE)))
+    end
+    local tag = tags and string_byte(tags, offset)
+    local psid
+    if not tag or tag == 0 or tag == target_tag then
+      psid = dict:get(kp .. "P" .. encode_u48(pos))
+    end
     if psid and not seen[psid] then
       local sval = dict:get(kp .. "S" .. encode_u48(psid))
       if sval then
@@ -1796,7 +1983,7 @@ function SeriesStore:remove(full_key, err_msg_lru_eviction)
 end
 
 function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
-                                   err_msg_lru_eviction)
+                                   err_msg_lru_eviction, preserve_empty)
   local dict = self.dict
   local kp = self.kp
   local max_pos = self:get_max_pos()
@@ -1814,11 +2001,8 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
     if sid and (not max_sid or sid <= max_sid) then
       local sid_bytes = encode_u48(sid)
       local sval = dict:get(kp .. "S" .. sid_bytes)
-      if sval then
-        local _, _, _, mname = unpack_srecord(sval)
-        if mname == metric_name then
-          to_delete[#to_delete + 1] = sid
-        end
+      if sval and matches_removal(self, sid_bytes, sval, metric_name, preserve_empty) then
+        to_delete[#to_delete + 1] = sid
       end
     end
   end
@@ -1845,12 +2029,9 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
       local sid = to_delete[idx]
       local sid_bytes = encode_u48(sid)
       local sval = dict:get(kp .. "S" .. sid_bytes)
-      if sval then
-        local _, _, _, mname = unpack_srecord(sval)
-        if mname == metric_name then
-          local _, del_f = delete_series_locked(self, sid, sid_bytes, sval)
-          any_forcible = any_forcible or del_f
-        end
+      if sval and matches_removal(self, sid_bytes, sval, metric_name, preserve_empty) then
+        local _, del_f = delete_series_locked(self, sid, sid_bytes, sval)
+        any_forcible = any_forcible or del_f
       end
     end
     local _, verr, f_dv = bump_del_ver(self)

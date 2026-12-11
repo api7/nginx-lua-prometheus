@@ -22,6 +22,18 @@ assert(not writer:add("target", "eviction", 60))
 assert(#reader:list() == 2, "revived series was not discovered by peer")
 assert(writer:stats().max_pos == 2, "revival allocated an unnecessary position")
 
+-- Losing either allocator counter must preserve retired IDs and sparse positions.
+local ids = new("allocator_")
+local old_sid = assert(ids:get_or_create("retired", "", 0))
+assert(ids:get_or_create("survivor", "", 0))
+assert(not ids:remove_series("retired", ""))
+d:delete(ids.max_pos_key)
+d:delete(ids.next_sid_key)
+local newcomer = new("allocator_")
+assert(newcomer:list()[1] == "survivor", "fresh instance lost the surviving position")
+local replacement = assert(newcomer:get_or_create("new", "", 0))
+assert(replacement > old_sid, "fresh instance reused the retired SID")
+
 -- Expiration racing between lookup and renewal still leaves the series live.
 writer = new("boundary_")
 assert(not writer:add("target", "eviction", 60))
@@ -223,6 +235,13 @@ if xw_revive_prom and ngx.worker.count and ngx.worker.count() >= 2 then
          "real cross-worker unsynced buffer was dropped after permanent upgrade: " .. xw_out)
   assert(xw_del_out:find('xw_del_total{k="x"} 3\n', 1, true),
          "real cross-worker del() failed to invalidate peer lookup cache: " .. xw_del_out)
+
+  -- A draining worker still holds the old bucket boundaries after its peer switches.
+  run_on_worker(0, "hist_old")
+  run_on_worker(1, "hist_new")
+  run_on_worker(0, "hist_old_write")
+  run_on_worker(0, "hist_check")
+  run_on_worker(1, "hist_check")
 end
 
 -- Ephemeral series hitting watermark + expiring must accept new series (auto and post-cleanup).
@@ -360,6 +379,8 @@ do
   p._counter:sync()
   for _, inst in ipairs({p, peer}) do
     local inf_out = table.concat(inst:metric_data())
+    local _, bucket_lines = inf_out:gsub("\ninf_only_int_h_bucket{", "")
+    assert(bucket_lines == 1, "unexpected finite bucket for empty-buckets histogram")
     assert(inf_out:find('inf_only_int_h_bucket{r="/inf",le="+Inf"} 1\n', 1, true),
            "missing +Inf bucket for empty-buckets histogram")
     assert(inf_out:find('inf_only_int_h_count{r="/inf"} 1\n', 1, true),
@@ -376,17 +397,32 @@ if tiny_64k_prom then
   local th = tiny_64k_prom:histogram(
     "tiny_exp_h", "Tiny exp hist", {"k"}, {0.01, 0.1, 0.5, 1, 5, 10}, 0.05)
   local pad = string.rep("h", 80)
+  local fresh = "new_100_" .. pad
   for i = 1, 200 do
     th:observe(0.25, {"old_" .. i .. "_" .. pad})
     th:observe(2.5, {"old_" .. i .. "_" .. pad})
   end
   tiny_64k_prom._counter:sync()
-  ngx.sleep(0.1)
-  th:observe(0.05, {"fresh_after_hist_exp"})
-  tiny_64k_prom._counter:sync()
-  local th_out = table.concat(tiny_64k_prom:metric_data())
-  assert(th_out:find('tiny_exp_h_count{k="fresh_after_hist_exp"} 1\n', 1, true),
+  local before = table.concat(tiny_64k_prom:metric_data())
+  assert(before:find('tiny_exp_h_count{k="old_', 1, true), "no expiring histogram admitted")
+  local live_before = tiny_64k_prom:stats().active_series
+  th:observe(0.05, {fresh})
+  assert(not table.concat(tiny_64k_prom:metric_data()):find('tiny_exp_h_count{k="' .. fresh, 1, true),
+         "fresh histogram was admitted before expiry")
+  -- Admission can remain throttled after the leases expire. Retry the same
+  -- tuple until on-demand reclamation succeeds, without running the sweeper.
+  local count = 'tiny_exp_h_count{k="' .. fresh .. '"} 1\n'
+  local until_at = ngx.now() + 2
+  local admitted
+  repeat
+    ngx.sleep(0.05)
+    th:observe(0.05, {fresh})
+    admitted = table.concat(tiny_64k_prom:metric_data()):find(count, 1, true)
+  until admitted or ngx.now() >= until_at
+  assert(admitted,
          "expiring histogram locked out new series under watermark slab pinning")
+  assert(tiny_64k_prom:stats().active_series <= live_before,
+         "fresh histogram was admitted without reclaiming any old series")
 end
 
 ngx.say("ok")
