@@ -127,6 +127,10 @@ section of nginx configuration.
     or reserved headroom is consumed by lazy bucket / `__overflow__` writes),
     eviction-capable operations such as lock `dict:add` or `dict:incr` can still
     trigger LRU evictions, which are logged as `ERR` and reported after they occur.
+    If a worker runs out of space allocating a histogram bucket during sync,
+    it drops that series' buffered observations for the current batch and logs
+    the error. Its sum and bucket counts keep their previous values. Other
+    series in the same batch can still flush.
   * `on_full` (string): policy when a new series cannot be registered due to
     dictionary watermark or `max_series_per_metric`. `"drop_new"` (default)
     drops only the new series and increments the error metric; `"overflow"`
@@ -134,7 +138,8 @@ section of nginx configuration.
   * `max_series_per_metric` (number): optional per-metric active series cap
     (when `on_full = "overflow"`, this total includes the reserved
     `__overflow__` series, so set `>= 2` to retain normal series alongside
-    `__overflow__`).
+    `__overflow__`). If you switch a full family from `drop_new` to `overflow`,
+    it keeps its existing series and reserves the next available slot for overflow.
   * `on_full_callback` (function): optional callback invoked with the error
     message when a shared-dictionary capacity limit is reached.
   * `remove_expired_keys_interval` (number): cleanup interval in seconds.

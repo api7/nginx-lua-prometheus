@@ -120,6 +120,29 @@ local function lease_is_live(dict, kp, sb, exptime)
   return sval ~= nil and string_byte(sval, 8) ~= 1, lease_err
 end
 
+local function sid_is_live(dict, kp, sid, sb)
+  if alive_sids[sid] == nil then
+    alive_sids[sid] = lease_is_live(dict, kp, sb)
+  end
+  return alive_sids[sid]
+end
+
+local function reserve_slot(dict, key, skey)
+  if dict:get(key) ~= nil then
+    return true
+  end
+  local ok, err = dict:safe_add(key, 0)
+  if not ok then
+    return err == "exists", err
+  end
+  -- A deletion may have finished before safe_add. SIDs are never reused.
+  if dict:get(skey) == nil then
+    dict:delete(key)
+    return false
+  end
+  return true
+end
+
 local function flush_increments(self)
   local dict = self.dict
   local st = self.state
@@ -148,16 +171,42 @@ local function flush_increments(self)
 
   -- 2. Flush packed integer-keyed slot increments (zero table alloc per window).
   local slot_incs = self.slot_increments
+  -- Histogram sums cover every observed bucket in this batch. Reserve only
+  -- its touched slots before changing any value, including an overflow sum
+  -- that has never been written. A failed reservation drops this SID's batch.
+  if st.has_histogram_deltas and dict.safe_add then
+    for packed in pairs(slot_incs) do
+      local slot = packed % 256
+      if slot > 0 then
+        local sid = math_floor((packed - slot) / 256)
+        local sb = cache_sid_bytes(st, sid, nil)
+        if sid_is_live(dict, kp, sid, sb) then
+          local vprefix = kp .. "V" .. sb
+          local skey = kp .. "S" .. sb
+          local ready, reserve_err = reserve_slot(dict, vprefix .. SLOT_BYTES[0], skey)
+          if ready then
+            ready, reserve_err = reserve_slot(dict, vprefix .. SLOT_BYTES[slot], skey)
+          end
+          if not ready then
+            alive_sids[sid] = false
+            if reserve_err then
+              ngx.log(ngx.ERR, "error reserving histogram slot in shdict: sid=", sid,
+                ", err: ", reserve_err)
+              ok = false
+              saw_full = saw_full or reserve_err == "no memory"
+            end
+          end
+        end
+      end
+    end
+  end
+  st.has_histogram_deltas = nil
+
   for packed, step in pairs(slot_incs) do
     local slot = packed % 256
     local sid = math_floor((packed - slot) / 256)
     local sb = cache_sid_bytes(st, sid, nil)
-    local alive = alive_sids[sid]
-    if alive == nil then
-      alive = lease_is_live(dict, kp, sb)
-      alive_sids[sid] = alive
-    end
-    if alive then
+    if sid_is_live(dict, kp, sid, sb) then
       local vkey = kp .. "V" .. sb .. SLOT_BYTES[slot]
       _, err, forcible = safe_incr_slot(dict, vkey, step, safe_write)
       if dict:get(kp .. "S" .. sb) == nil then
@@ -354,6 +403,9 @@ function _M:incr_slot(sid, slot, step, sid_bytes)
     self.slot_increments[packed] = cur + step
   else
     self.slot_increments[packed] = step
+    if slot > 0 then
+      self.state.has_histogram_deltas = true
+    end
   end
   return true
 end

@@ -1629,6 +1629,43 @@ function TestPrometheus:testNewPeerRecoversScanBoundAfterEviction()
   luaunit.assertNotNil(self.dict:get(peer.key_index.pos_checkpoint_key))
 end
 
+function TestPrometheus:testOverflowReservationHonorsExistingSeriesCap()
+  local now, original_now = 100, ngx.now
+  ngx.now = function() return now end
+  self.dict.now_fn = ngx.now
+  local old = require("prometheus").init("metrics", {max_series_per_metric = 2})
+  local replacement = require("prometheus").init("metrics",
+    {max_series_per_metric = 2, on_full = "overflow"})
+  for _, release in ipairs({"delete", "expire"}) do
+    local name = "capped_switch_" .. release
+    local old_g = old:gauge(name, nil, {"k"}, release == "expire" and 1 or nil)
+    old_g:set(1, {"a"})
+    old_g:set(2, {"b"})
+    local g = replacement:gauge(name, nil, {"k"})
+    g:set(4, {"a"})
+    g:set(9, {"unavailable"})
+    local full = parse_samples(replacement)
+    luaunit.assertEquals(full[name .. '{k="a"}'], 4)
+    luaunit.assertEquals(full[name .. '{k="b"}'], 2)
+    luaunit.assertNil(full[name .. '{k="__overflow__"}'])
+    luaunit.assertNil(full[name .. '{k="unavailable"}'])
+    luaunit.assertEquals(self.dict:get(old.key_index.prefix .. "mcnt:" .. name), 2)
+    if release == "expire" then
+      now = now + 2
+    else
+      old_g:del({"b"})
+    end
+    g:set(7, {"excess"})
+    local recovered = parse_samples(replacement)
+    luaunit.assertEquals(recovered[name .. '{k="a"}'], 4)
+    luaunit.assertNil(recovered[name .. '{k="b"}'])
+    luaunit.assertEquals(recovered[name .. '{k="__overflow__"}'], 7)
+    luaunit.assertNil(recovered[name .. '{k="excess"}'])
+    luaunit.assertEquals(self.dict:get(old.key_index.prefix .. "mcnt:" .. name), 2)
+  end
+  ngx.now = original_now
+end
+
 function TestPrometheus:testCountWriteFailureDoesNotPublishCappedSeries()
   local p = require("prometheus").init("metrics", {max_series_per_metric = 1})
   local g = p:gauge("capped_g", "Capped gauge", {"k"})
@@ -1910,6 +1947,45 @@ function TestPrometheus:testRejectedHistogramWritePreservesActiveLease()
   luaunit.assertNil(samples.becomes_expiring_count)
 end
 
+function TestPrometheus:testRetiredMetricTypesCannotWriteReplacement()
+  local previous = require("prometheus").init("metrics", {on_full = "overflow"})
+  local g = previous:gauge("gauge_to_hist", nil, {"k"})
+  local c = previous:counter("counter_to_gauge", nil, {"k"})
+  local h = previous:histogram("hist_to_gauge", nil, {"k"}, {1})
+  g:set(20, {"shared"})
+  c:inc(20, {"shared"})
+  h:observe(20, {"shared"})
+  previous._counter:sync()
+
+  local current = require("prometheus").init("metrics", {on_full = "overflow"})
+  local new_hist = current:histogram("gauge_to_hist", nil, {"k"}, {10})
+  local new_gauge = current:gauge("counter_to_gauge", nil, {"k"})
+  local new_scalar = current:gauge("hist_to_gauge", nil, {"k"})
+  for _, label in ipairs({"shared", "__overflow__"}) do
+    new_hist:observe(5, {label})
+    new_gauge:set(3, {label})
+    new_scalar:set(4, {label})
+  end
+  current._counter:sync()
+  for _, label in ipairs({"shared", "__overflow__", "late"}) do
+    g:set(900, {label})
+    c:inc(700, {label})
+    h:observe(600, {label})
+  end
+  previous._counter:sync()
+  local rows = parse_samples(current)
+  for _, label in ipairs({"shared", "__overflow__"}) do
+    local suffix = '{k="' .. label .. '"}'
+    luaunit.assertEquals(rows["gauge_to_hist_sum" .. suffix], 5)
+    luaunit.assertEquals(rows["gauge_to_hist_count" .. suffix], 1)
+    luaunit.assertEquals(rows["counter_to_gauge" .. suffix], 3)
+    luaunit.assertEquals(rows["hist_to_gauge" .. suffix], 4)
+  end
+  luaunit.assertNil(rows['counter_to_gauge{k="late"}'])
+  luaunit.assertNil(rows['hist_to_gauge{k="late"}'])
+  luaunit.assertNil(self.dict:get('\255Dgauge_to_hist\0{k="late"}'))
+end
+
 function TestPrometheus:testEvictedHistogramMetadataBeforeRegistration()
   local h = self.p:histogram("layout_loss", "Histogram", {"k"}, {1})
   h:observe(5, {"old"})
@@ -1947,6 +2023,24 @@ function TestPrometheus:testBusyHistogramLayoutChangeRetriesWithNewCutoff()
   luaunit.assertEquals(store:get_metric_meta("busy_layout").le_suffixes[1], 'le="1"}')
   new:observe(5)
   luaunit.assertEquals(parse_samples(peer)['busy_layout_bucket{le="10"}'], 1)
+end
+
+function TestPrometheus:testBucketLabelsRoundTripAdjacentDoubles()
+  local buckets = {1e-20, 1e-20 + 2 ^ -119, 0.000000123456789, 1, 1 + 2 ^ -52}
+  local h = self.p:histogram("precise_h", nil, nil, buckets)
+  for _, bound in ipairs(buckets) do
+    h:observe(bound)
+  end
+  local raw = table.concat(self.p:metric_data())
+  local pos = 0
+  for label, count in raw:gmatch('precise_h_bucket{le="([^"]+)"} (%d+)\n') do
+    if label ~= "+Inf" then
+      pos = pos + 1
+      luaunit.assertEquals(tonumber(label), buckets[pos])
+      luaunit.assertEquals(tonumber(count), pos)
+    end
+  end
+  luaunit.assertEquals(pos, #buckets)
 end
 
 function TestPrometheus:testExtremeBucketsReloadShapeAndDirectoryDedupe()

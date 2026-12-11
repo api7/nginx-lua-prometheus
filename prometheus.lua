@@ -20,7 +20,6 @@ local SLOT_BYTES = resty_counter_lib.SLOT_BYTES
 
 local ngx = ngx
 local ngx_re_gsub = ngx.re.gsub
-local assert = assert
 local error = error
 local type = type
 local pairs = pairs
@@ -256,50 +255,19 @@ local function check_metric_and_label_names(metric_name, label_names)
   end
 end
 
--- Pre-computes canonical `le="<bound>"}` strings once at histogram registration
--- time, reproducing v1's exact numeric formatting with zero regex at scrape.
+-- Preserve compact labels when they round-trip; all IEEE doubles can be
+-- distinguished using 17 significant decimal digits.
 local function construct_le_suffixes(buckets)
-  local max_order = 1
-  local max_precision = 1
-  local use_fmt = true
-  for _, bucket in ipairs(buckets) do
-    assert(type(bucket) == "number", "bucket boundaries should be numeric")
-    local bucket_str = string_format("%f", bucket)
-    local as_string = ngx_re_gsub(bucket_str, "0*$", "", "jo")
-    local dot_idx = string_find(as_string, ".", 1, true)
-    if not dot_idx then
-      use_fmt = false
-      break
-    end
-    max_order = math_max(max_order, dot_idx - 1)
-    max_precision = math_max(max_precision, #as_string - dot_idx)
-  end
-
-  local width = max_order + max_precision + 1
   local suffixes = {}
-  if use_fmt and width < 100 and max_precision < 100 then
-    local fmt = "%0" .. width .. "." .. max_precision .. "f"
-    local prev_num
-    local distinct = true
-    for i, bucket in ipairs(buckets) do
-      local num = tonumber(fmt:format(bucket))
-      if not num or (bucket ~= 0 and num == 0) or (prev_num and num <= prev_num) then
-        distinct = false
-        break
-      end
-      if num == math_floor(num) and math_abs(num) < 9007199254740992 then
-        num = math_floor(num)
-      end
-      prev_num = num
-      suffixes[i] = 'le="' .. tostring(num) .. '"}'
-    end
-    if distinct then
-      return suffixes
-    end
-  end
-
   for i, bucket in ipairs(buckets) do
-    suffixes[i] = 'le="' .. tostring(bucket) .. '"}'
+    if bucket == math_floor(bucket) and math_abs(bucket) < 9007199254740992 then
+      bucket = math_floor(bucket)
+    end
+    local label = tostring(bucket)
+    if tonumber(label) ~= bucket then
+      label = string_format("%.17g", bucket)
+    end
+    suffixes[i] = 'le="' .. label .. '"}'
   end
   return suffixes
 end
@@ -380,13 +348,14 @@ local function ensure_overflow_entry(parent, metric)
     metric_name = metric.name,
     label_suffix = ov_suffix,
     max_slot = metric.max_slot,
+    max_series = metric.max_series,
     prealloc_slot0 = false,
     bypass_watermark = true,
-    bucket_layout = metric._bucket_layout,
+    expected_metric = metric,
   }
   local err = parent.key_index:add(spec, ERR_MSG_LRU_EVICTION, nil)
   if spec.sid then
-    local shape_err = parent.key_index:histogram_layout_error(metric.name, metric._bucket_layout)
+    local shape_err = parent.key_index:metric_layout_error(metric.name, metric)
     if shape_err then
       return shape_err
     end
@@ -622,16 +591,21 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
     return nil, ov_err, ckey, label_suffix
   end
 
+  -- A full family can predate the switch to overflow. Give the reserved
+  -- tuple the next available slot before admitting a new ordinary tuple.
+  local ov_err
+  if self.max_series and self._overflow_suffix and not self._overflow_entry then
+    ov_err = ensure_overflow_entry(parent, self)
+  end
   local sid, sid_bytes, store_err, revived = store:get_or_create(
     self.name, label_suffix, self.max_slot, self.exptime,
-    ERR_MSG_LRU_EVICTION, self.max_series, self.typ ~= TYPE_GAUGE, false, self._bucket_layout)
+    ERR_MSG_LRU_EVICTION, self.max_series, self.typ ~= TYPE_GAUGE, false, self)
   if revived then
     invalidate_parent_lookups(parent)
   end
 
   if not sid then
-    local ov_err
-    if parent.on_full == "overflow" and self.label_count > 0
+    if not ov_err and parent.on_full == "overflow" and self.label_count > 0
         and is_capacity_error(store_err) then
       local ov
       ov, ov_err = get_live_overflow_entry(parent, self)
@@ -645,12 +619,9 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
   end
 
   -- get_or_create can yield while the layout changes in a peer worker.
-  local shape_err = store:histogram_layout_error(self.name, self._bucket_layout)
+  local shape_err = store:metric_layout_error(self.name, self)
   if shape_err then
     return nil, shape_err
-  end
-  if not self.is_error_metric and self.typ ~= TYPE_HISTOGRAM and self._meta_synced ~= false then
-    store:put_metric_meta(self.name, self.typ, self.help, self.le_suffixes, true)
   end
 
   local kp = store.kp

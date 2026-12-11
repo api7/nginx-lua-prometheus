@@ -309,13 +309,17 @@ function SeriesStore.pack_bucket_layout(suffixes)
   return table.concat(parts)
 end
 
-function SeriesStore:histogram_layout_error(name, layout)
-  if layout then
-    local raw = self.dict:get(self.kp .. "M" .. name)
-    if not raw or #raw < 5 or string_byte(raw) ~= 0x4
-        or string_sub(raw, 5 + decode_u16(raw, 3)) ~= layout then
-      return "Histogram bucket layout is no longer active for " .. name
-    end
+function SeriesStore:metric_layout_error(name, expected)
+  if not expected then
+    return nil -- Raw KeyIndex entries have no registered metric type.
+  end
+  local raw = self.dict:get(self.kp .. "M" .. name)
+  if not raw or #raw < 5 or string_byte(raw) ~= expected.typ then
+    return "Metric type is no longer active for " .. name
+  end
+  if expected._bucket_layout
+      and string_sub(raw, 5 + decode_u16(raw, 3)) ~= expected._bucket_layout then
+    return "Histogram bucket layout is no longer active for " .. name
   end
 end
 
@@ -1317,14 +1321,14 @@ function SeriesStore:renew_or_revive_lease(sid, sid_bytes, exptime, max_slot,
 end
 
 local function lookup_existing_sid(self, sid, metric_name, max_slot, exptime,
-                                   prealloc_slot0, bucket_layout)
+                                   prealloc_slot0, expected_metric)
   if not sid then
     return nil, nil, nil, false
   end
   -- Check the descriptor after reading D and before touching this SID's lease.
   -- A later layout change retires this SID, so it cannot target its replacement.
-  if bucket_layout then
-    local layout_err = self:histogram_layout_error(metric_name, bucket_layout)
+  if expected_metric then
+    local layout_err = self:metric_layout_error(metric_name, expected_metric)
     if layout_err then
       return nil, nil, layout_err, false
     end
@@ -1363,7 +1367,7 @@ end
 
 -- Fast lookup for an already-registered series in shared_dict.
 function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
-                                prealloc_slot0, bucket_layout)
+                                prealloc_slot0, expected_metric)
   local exp_err
   exptime, exp_err = normalize_exptime(exptime)
   if exp_err then
@@ -1374,7 +1378,7 @@ function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
     return nil, nil, "Series key exceeds maximum 65535-byte shared_dict key length", false
   end
   return lookup_existing_sid(self, self.dict:get(dkey), metric_name, max_slot, exptime,
-                             prealloc_slot0, bucket_layout)
+                             prealloc_slot0, expected_metric)
 end
 
 local function metric_count_locked(self, key, name)
@@ -1407,7 +1411,7 @@ end
 
 local function register_series_internal(self, metric_name, label_suffix, max_slot,
                                         exptime, err_msg_lru_eviction, max_series,
-                                        prealloc_slot0, bypass_watermark, bucket_layout)
+                                        prealloc_slot0, bypass_watermark, expected_metric)
   local dict = self.dict
   local kp = self.kp
   local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
@@ -1428,7 +1432,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
   end
 
   local existing, existing_bytes, lookup_err, revived = lookup_existing_sid(
-    self, dict:get(dkey), metric_name, max_slot, exptime, prealloc_slot0, bucket_layout)
+    self, dict:get(dkey), metric_name, max_slot, exptime, prealloc_slot0, expected_metric)
   if existing or lookup_err then
     return existing, existing_bytes, format_warn(lookup_err, not existing), revived
   end
@@ -1460,7 +1464,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     end
     return nil, nil, "Failed to acquire series index lock: " .. tostring(lock_err)
   end
-  local layout_err = self:histogram_layout_error(metric_name, bucket_layout)
+  local layout_err = self:metric_layout_error(metric_name, expected_metric)
   if layout_err then
     release_lock(self, locked)
     return nil, nil, layout_err, false
@@ -1825,7 +1829,7 @@ function SeriesStore:add(key_or_spec, err_msg_lru_eviction, exptime)
       key_or_spec.max_series,
       key_or_spec.prealloc_slot0 ~= false,
       key_or_spec.bypass_watermark == true,
-      key_or_spec.bucket_layout
+      key_or_spec.expected_metric
     )
     key_or_spec.sid = sid
     key_or_spec.sid_bytes = sid_bytes
@@ -1852,9 +1856,9 @@ end
 
 function SeriesStore:get_or_create(metric_name, label_suffix, max_slot, exptime,
                                    err_msg_lru_eviction, max_series, prealloc_slot0,
-                                   bypass_watermark, bucket_layout)
+                                   bypass_watermark, expected_metric)
   local sid, sid_bytes, lerr, revived =
-    self:lookup_sid(metric_name, label_suffix, max_slot, exptime, prealloc_slot0, bucket_layout)
+    self:lookup_sid(metric_name, label_suffix, max_slot, exptime, prealloc_slot0, expected_metric)
   if lerr then
     local full_err = lerr
     if lerr == "no memory" or lerr == "lru eviction" then
@@ -1872,7 +1876,7 @@ function SeriesStore:get_or_create(metric_name, label_suffix, max_slot, exptime,
     max_series = max_series,
     prealloc_slot0 = prealloc_slot0,
     bypass_watermark = bypass_watermark,
-    bucket_layout = bucket_layout,
+    expected_metric = expected_metric,
   }
   local err = self:add(spec, err_msg_lru_eviction, exptime)
   return spec.sid, spec.sid_bytes, err, spec.revived

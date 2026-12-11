@@ -338,6 +338,39 @@ end
 
 if wm_zero_64k_prom then
   local wdict = ngx.shared.wm_zero_64k_metrics
+  local h = wm_zero_64k_prom:histogram("histogram_oom", nil, nil, {1, 10})
+  local counter = wm_zero_64k_prom:counter("counter_during_histogram_oom")
+  h:observe(0.5)
+  counter:inc(1)
+  assert(wm_zero_64k_prom._counter:sync())
+  local filled = 0
+  while true do
+    local ok, err = wdict:safe_add(string.format("f%08d", filled + 1), 1)
+    if not ok then
+      assert(err == "no memory", err)
+      break
+    end
+    filled = filled + 1
+  end
+  h:observe(5)
+  counter:inc(2)
+  assert(not wm_zero_64k_prom._counter:sync())
+  local data = table.concat(wm_zero_64k_prom:metric_data())
+  assert(data:find("histogram_oom_sum 0.5\n", 1, true))
+  assert(data:find("histogram_oom_count 1\n", 1, true))
+  assert(data:find("counter_during_histogram_oom 3\n", 1, true))
+  for i = 1, filled do
+    wdict:delete(string.format("f%08d", i))
+  end
+  h:observe(5)
+  data = table.concat(wm_zero_64k_prom:metric_data())
+  assert(data:find("histogram_oom_sum 5.5\n", 1, true))
+  assert(data:find("histogram_oom_count 2\n", 1, true))
+  assert(data:find('histogram_oom_bucket{le="10"} 2\n', 1, true))
+end
+
+if wm_zero_64k_prom then
+  local wdict = ngx.shared.wm_zero_64k_metrics
   local c_keep = wm_zero_64k_prom:counter("wm0_keep_c", "Keep", {"k"})
   local h_wm0 = wm_zero_64k_prom:histogram("wm0_lat_h", "Lat", {"k"}, {0.01, 0.1, 1, 5, 10})
   local c_rev = wm_zero_64k_prom:counter("wm0_rev_c", "Rev", {"k"}, 0.05)
