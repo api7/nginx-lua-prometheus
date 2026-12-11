@@ -270,12 +270,14 @@ local function bump_del_ver(self)
 end
 
 -- Packs/unpacks "<kp>S<sid>" binary record:
--- bytes 1..6: pos (u48), byte 7: max_slot (u8), byte 8: has_exp (0/1),
+-- bytes 1..6: pos (u48), byte 7: max_slot (u8), byte 8: permanent (0),
+-- expiring (1), or an unclaimed permanent raw KeyIndex reservation (2),
 -- bytes 9..10: mlen (u16), bytes 11..(10+mlen): metric_name, rest: label_suffix
-local function pack_srecord(pos_bytes, max_slot, has_exp, metric_name, label_suffix)
+local RAW_RESERVATION = 2
+local function pack_srecord(pos_bytes, max_slot, has_exp, metric_name, label_suffix, raw_reservation)
   local mlen = #metric_name
   return pos_bytes
-    .. string_char(max_slot or 0, has_exp and 1 or 0)
+    .. string_char(max_slot or 0, has_exp and 1 or raw_reservation and RAW_RESERVATION or 0)
     .. encode_u16(mlen)
     .. metric_name
     .. label_suffix
@@ -314,7 +316,10 @@ function SeriesStore:metric_layout_error(name, expected)
     return nil -- Raw KeyIndex entries have no registered metric type.
   end
   local raw = self.dict:get(self.kp .. "M" .. name)
-  if not raw or #raw < 5 or string_byte(raw) ~= expected.typ then
+  if not raw then
+    return "Missing shared metric metadata for " .. name .. "; register it again from the current configuration"
+  end
+  if #raw < 5 or string_byte(raw) ~= expected.typ then
     return "Metric type is no longer active for " .. name
   end
   if expected._bucket_layout
@@ -334,7 +339,7 @@ local function matches_removal(self, sb, record, name, preserve_empty)
   local _, max_slot, _, family = unpack_srecord(record)
   -- Legacy KeyIndex:add can reserve a SID before the histogram is declared.
   -- It has neither bucket slots nor a value to invalidate on layout recovery.
-  return family == name and (not preserve_empty or max_slot > 0
+  return family == name and (not preserve_empty or string_byte(record, 8) ~= RAW_RESERVATION or max_slot > 0
     or self.dict:get(self.kp .. "V" .. sb .. SLOT_BYTES[0]) ~= nil)
 end
 
@@ -453,9 +458,8 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     report_meta_capacity(f_lock, nil, f_lock)
     return true
   end
-  -- An evicted descriptor can leave old histogram slots in the directory.
-  -- Their bounds cannot be inferred from their number, even when it matches.
-  local wipe_old = existing == nil and typ == 0x4 and self:get_max_pos(true) > 0
+  -- An evicted descriptor leaves no proof of a scalar's type or histogram's bounds.
+  local wipe_old = existing == nil and self:get_max_pos(true) > 0
   local cutoff_sid
   if existing ~= nil then
     local old = self:get_metric_meta(metric_name)
@@ -974,7 +978,7 @@ local function reclaim_expired_batch_locked(self, max_scan)
   return reclaimed, any_forcible
 end
 
-local function ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
+local function ensure_no_expiry_locked(self, sid, sid_bytes, max_slot, claim_raw)
   local dict = self.dict
   local kp = self.kp
   local sval = dict:get(kp .. "S" .. sid_bytes)
@@ -988,7 +992,7 @@ local function ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
   local set_fn = dict.safe_set or dict.set
   local new_max_slot = math_max(max_slot or 0, rec_max_slot or 0)
   if not has_exp then
-    if new_max_slot > (rec_max_slot or 0) then
+    if new_max_slot > (rec_max_slot or 0) or (claim_raw and string_byte(sval, 8) == RAW_RESERVATION) then
       local widened = pack_srecord(
         encode_u48(pos), new_max_slot, false, metric_name, label_suffix)
       local ok_w, err_w, f_w = set_fn(dict, kp .. "S" .. sid_bytes, widened)
@@ -1026,12 +1030,13 @@ local function ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
   return false, "reclaimed", false, nil, nil
 end
 
-function SeriesStore:ensure_no_expiry(sid, sid_bytes, max_slot)
+function SeriesStore:ensure_no_expiry(sid, sid_bytes, max_slot, claim_raw)
   local sval = self.dict:get(self.kp .. "S" .. sid_bytes)
   if sval == nil then
     return false, "reclaimed", false, nil, nil
   end
   if string_byte(sval, 8) ~= 1
+      and not (claim_raw and string_byte(sval, 8) == RAW_RESERVATION)
       and (string_byte(sval, 7) or 0) >= (max_slot or 0) then
     return true, nil, false, sid, sid_bytes
   end
@@ -1041,7 +1046,7 @@ function SeriesStore:ensure_no_expiry(sid, sid_bytes, max_slot)
       or ("Failed to acquire series index lock: " .. tostring(lock_err))
     return false, out_err, false, nil, nil
   end
-  local ok, err, rev, nsid, nsb = ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
+  local ok, err, rev, nsid, nsb = ensure_no_expiry_locked(self, sid, sid_bytes, max_slot, claim_raw)
   release_lock(self, locked)
   if ok and not err and f_lock then
     err = "lru eviction"
@@ -1322,9 +1327,6 @@ end
 
 local function lookup_existing_sid(self, sid, metric_name, max_slot, exptime,
                                    prealloc_slot0, expected_metric)
-  if not sid then
-    return nil, nil, nil, false
-  end
   -- Check the descriptor after reading D and before touching this SID's lease.
   -- A later layout change retires this SID, so it cannot target its replacement.
   if expected_metric then
@@ -1332,6 +1334,9 @@ local function lookup_existing_sid(self, sid, metric_name, max_slot, exptime,
     if layout_err then
       return nil, nil, layout_err, false
     end
+  end
+  if not sid then
+    return nil, nil, nil, false
   end
   local sid_bytes = encode_u48(sid)
   local revived = false
@@ -1353,7 +1358,7 @@ local function lookup_existing_sid(self, sid, metric_name, max_slot, exptime,
       sid_bytes = nsb
     end
   else
-    local ok, lerr = self:ensure_no_expiry(sid, sid_bytes, max_slot)
+    local ok, lerr = self:ensure_no_expiry(sid, sid_bytes, max_slot, expected_metric ~= nil)
     if not ok then
       if lerr == "reclaimed" then
         return nil, nil, nil, false
@@ -1487,7 +1492,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
       end
       dict:delete(dkey)
     else
-      local ok, lerr = ensure_no_expiry_locked(self, sid, sid_bytes, max_slot)
+      local ok, lerr = ensure_no_expiry_locked(self, sid, sid_bytes, max_slot, expected_metric ~= nil)
       if ok then
         release_lock(self, locked)
         return sid, sid_bytes, format_warn(lerr, f_lock), false
@@ -1637,7 +1642,8 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     end
 
     local pos_bytes = encode_u48(pos)
-    local sval = pack_srecord(pos_bytes, max_slot or 0, has_exp, metric_name, label_suffix)
+    local raw_reservation = not expected_metric and not do_prealloc and (max_slot or 0) == 0
+    local sval = pack_srecord(pos_bytes, max_slot or 0, has_exp, metric_name, label_suffix, raw_reservation)
 
     local function rollback_pos()
       if pos_from_max then
@@ -1882,8 +1888,22 @@ function SeriesStore:get_or_create(metric_name, label_suffix, max_slot, exptime,
   return spec.sid, spec.sid_bytes, err, spec.revived
 end
 
+-- Scans can yield before deletion. Check the handle inside each mutation
+-- lock so a reload cannot replace the family between the check and deletion.
+local function acquire_removal_lock(self, timeout, expected_metric)
+  local token, err, forced = acquire_lock(self, timeout)
+  if token and expected_metric then
+    err = self:metric_layout_error(expected_metric.name, expected_metric)
+    if err then
+      release_lock(self, token)
+      return nil, err, forced
+    end
+  end
+  return token, err, forced
+end
+
 function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_eviction,
-                                   silent_if_missing)
+                                   silent_if_missing, expected_metric)
   local dict = self.dict
   local kp = self.kp
   local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
@@ -1935,7 +1955,7 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
     return nil
   end
 
-  local locked, lock_err, f_lock = acquire_lock(self)
+  local locked, lock_err, f_lock = acquire_removal_lock(self, nil, expected_metric)
   if not locked then
     if lock_err == "no memory" then
       report_eviction(self, err_msg_lru_eviction or self.full_err_msg)
@@ -1987,7 +2007,7 @@ function SeriesStore:remove(full_key, err_msg_lru_eviction)
 end
 
 function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
-                                   err_msg_lru_eviction, preserve_empty)
+                                   err_msg_lru_eviction, preserve_empty, expected_metric)
   local dict = self.dict
   local kp = self.kp
   local max_pos = self:get_max_pos()
@@ -2020,7 +2040,7 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
   local any_forcible = false
   local last_verr
   for start_i = 1, total, batch_size do
-    local locked, lock_err, f_lock = acquire_lock(self, lock_timeout_sec)
+    local locked, lock_err, f_lock = acquire_removal_lock(self, lock_timeout_sec, expected_metric)
     if not locked then
       if lock_err == "no memory" then
         report_eviction(self, err_msg_lru_eviction or self.full_err_msg)

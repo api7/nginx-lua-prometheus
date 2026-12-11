@@ -127,6 +127,15 @@ section of nginx configuration.
     or reserved headroom is consumed by lazy bucket / `__overflow__` writes),
     eviction-capable operations such as lock `dict:add` or `dict:incr` can still
     trigger LRU evictions, which are logged as `ERR` and reported after they occur.
+    If eviction removes a metric family's shared descriptor, an uncached write
+    reports `Missing shared metric metadata`. Cached writes can still reach
+    their original series. A collector that registered the family omits it
+    until recovery. A peer can still expose scalar values without a type,
+    as it does for raw key-index entries. Free capacity or increase the shared
+    dictionary size, then reload NGINX so the current configuration registers
+    the metric again. Ensure workers using older configurations have finished
+    registering metrics. Registration discards that family's previous samples
+    because their type or bucket boundaries can no longer be verified.
     If a worker runs out of space allocating a histogram bucket during sync,
     it drops that series' buffered observations for the current batch and logs
     the error. Its sum and bucket counts keep their previous values. Other

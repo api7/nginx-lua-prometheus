@@ -1986,6 +1986,41 @@ function TestPrometheus:testRetiredMetricTypesCannotWriteReplacement()
   luaunit.assertNil(self.dict:get('\255Dgauge_to_hist\0{k="late"}'))
 end
 
+function TestPrometheus:testExplicitRegistrationRecoversEvictedDescriptor()
+  local Prometheus = require("prometheus")
+  local old = self.p:gauge("lost_descriptor", "Retired", {"k"})
+  old:set(-9, {"hot"})
+  local reader = Prometheus.init("metrics")
+  luaunit.assertStrContains(table.concat(reader:metric_data()), "# TYPE lost_descriptor gauge\n")
+  local active = Prometheus.init("metrics")
+  local counter = active:counter("lost_descriptor", "Current", {"k"})
+  counter:inc(7, {"hot"})
+  active._counter:sync()
+  local mk = active.key_index.kp .. "Mlost_descriptor"
+  self.dict:delete(mk)
+  local raw = table.concat(self.p:metric_data()) .. table.concat(reader:metric_data())
+  luaunit.assertNotStrContains(raw, "# TYPE lost_descriptor")
+  luaunit.assertNil(self.dict:get(mk))
+  old:set(999, {"hot"})
+  counter:inc(1, {"cold"})
+  luaunit.assertStrContains(table.concat(ngx.logs or {}, "\n"), "Missing shared metric metadata for lost_descriptor")
+  luaunit.assertNil(self.dict:get(mk))
+  local restored = Prometheus.init("metrics")
+  restored:counter("lost_descriptor", "Current", {"k"}):inc(3, {"hot"})
+  old:set(999, {"hot"})
+  local samples = parse_samples(restored)
+  luaunit.assertEquals(samples['lost_descriptor{k="hot"}'], 3)
+  luaunit.assertNil(samples['lost_descriptor{k="cold"}'])
+  luaunit.assertStrContains(table.concat(reader:metric_data()), "# TYPE lost_descriptor counter\n")
+
+  local no_series = self.p:gauge("never_observed")
+  self.dict:delete(active.key_index.kp .. "Mnever_observed")
+  no_series:set(9)
+  luaunit.assertNil(parse_samples(self.p).never_observed)
+  restored:gauge("never_observed"):set(2)
+  luaunit.assertEquals(parse_samples(restored).never_observed, 2)
+end
+
 function TestPrometheus:testEvictedHistogramMetadataBeforeRegistration()
   local h = self.p:histogram("layout_loss", "Histogram", {"k"}, {1})
   h:observe(5, {"old"})
@@ -2002,6 +2037,64 @@ function TestPrometheus:testEvictedHistogramMetadataBeforeRegistration()
     luaunit.assertEquals(samples['layout_loss_bucket{k="new",le="10"}'], 1)
     luaunit.assertEquals(samples['layout_loss_sum{k="new"}'], 5)
   end
+end
+
+function TestPrometheus:testClaimedRawReservationRetiredAfterMetadataLoss()
+  local store = self.p.key_index
+  local dkey = store.kp .. "Dreserved" .. "\0"
+  assert(not store:add("reserved", "eviction"))
+  local sid = assert(self.dict:get(dkey))
+  local old = self.p:gauge("reserved")
+  old:set(-9)
+  luaunit.assertEquals(self.dict:get(dkey), sid)
+  local encode = require("prometheus_resty_counter").encode_u48
+  self.dict:delete(store.kp .. "V" .. encode(sid) .. "\0")
+  self.dict:delete(store.kp .. "Mreserved")
+  local current = require("prometheus").init("metrics")
+  current:counter("reserved"):inc(3)
+  old:set(999)
+  luaunit.assertNotEquals(self.dict:get(dkey), sid)
+  luaunit.assertEquals(parse_samples(current).reserved, 3)
+end
+
+function TestPrometheus:testRetiredMetricCannotDeleteOrResetReplacement()
+  local old = self.p:gauge("remove_after_reload", nil, {"k"})
+  old:set(9, {"shared"})
+  local current = require("prometheus").init("metrics", {on_full = "overflow"})
+  local d, store = self.dict, self.p.key_index
+  local add = d.add
+  -- Commit the replacement after del() has scanned its targets and before
+  -- it acquires the index lock and rereads the directory.
+  local replacement
+  d.add = function(dict, key, ...)
+    if key == store.lock_key then
+      d.add = add
+      replacement = current:histogram("remove_after_reload", nil, {"k"}, {10})
+      for _, label in ipairs({"shared", "other", "__overflow__"}) do
+        replacement:observe(5, {label})
+      end
+      current._counter:sync()
+    end
+    return add(dict, key, ...)
+  end
+  old:del({"shared"})
+  luaunit.assertNotNil(replacement)
+  luaunit.assertEquals(parse_samples(current)['remove_after_reload_sum{k="shared"}'], 5)
+  old:reset()
+  local rows = parse_samples(current)
+  for _, label in ipairs({"shared", "other", "__overflow__"}) do
+    luaunit.assertEquals(rows['remove_after_reload_count{k="' .. label .. '"}'], 1)
+  end
+  local next_instance = require("prometheus").init("metrics")
+  local same = next_instance:histogram("remove_after_reload", nil, {"k"}, {10})
+  same:reset()
+  luaunit.assertNil(parse_samples(current)['remove_after_reload_sum{k="shared"}'])
+  replacement:observe(3, {"new"})
+  local newer = require("prometheus").init("metrics")
+  local changed = newer:histogram("remove_after_reload", nil, {"k"}, {20})
+  changed:observe(6, {"new"})
+  replacement:reset()
+  luaunit.assertEquals(parse_samples(newer)['remove_after_reload_sum{k="new"}'], 6)
 end
 
 function TestPrometheus:testBusyHistogramLayoutChangeRetriesWithNewCutoff()

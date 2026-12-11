@@ -764,7 +764,7 @@ local function flush_deferred_inner(parent)
         if not is_deferred_item_live(parent, m, dkey, item) then
           if entry and not entry.is_overflow then
             m._store:remove_series(
-              m.name, item.label_suffix, ERR_MSG_LRU_EVICTION, true)
+              m.name, item.label_suffix, ERR_MSG_LRU_EVICTION, true, m)
             invalidate_parent_lookups(parent)
           end
         else
@@ -1056,7 +1056,7 @@ local function del_metric_series(self, label_values)
 
   local label_suffix = format_label_suffix(self.label_names, label_values)
   local rerr = self._store:remove_series(
-    self.name, label_suffix, ERR_MSG_LRU_EVICTION, true)
+    self.name, label_suffix, ERR_MSG_LRU_EVICTION, true, self)
   if self._overflow_suffix and label_suffix == self._overflow_suffix then
     ensure_overflow_entry(self.parent, self)
   end
@@ -1084,7 +1084,7 @@ local function reset_metric(self)
     return
   end
 
-  local rerr = self._store:remove_metric(self.name, nil, nil, ERR_MSG_LRU_EVICTION)
+  local rerr = self._store:remove_metric(self.name, nil, nil, ERR_MSG_LRU_EVICTION, nil, self)
   if rerr then
     self._log_error(rerr)
   end
@@ -1337,7 +1337,6 @@ function Prometheus.init(dict_name, options_or_prefix)
 
   self.registry = {}
   self.metric_order = {}
-  self.peer_meta_cache = {}
   self._deferred = nil
   self._deferred_count = 0
   self._op_seq = 0
@@ -1719,13 +1718,10 @@ function Prometheus:metric_data(options)
       local m = self.registry[mname]
       if series_list and m then
         local meta = store:get_metric_meta(mname)
-        if not meta and m._meta_synced ~= false and m.typ ~= TYPE_HISTOGRAM
-            and grouped_max_slot[mname] == 0 then
-          store:put_metric_meta(m.name, m.typ, m.help, m.le_suffixes, true)
-          meta = m
-        end
         if meta then
           out_n = emit_metric_family(self, meta, series_list, output, out_n)
+        else
+          self:log_error("Missing shared metric metadata for ", mname)
         end
       end
     end
@@ -1736,11 +1732,6 @@ function Prometheus:metric_data(options)
     for i = 1, #peer_names do
       local mname = peer_names[i]
       local meta = store:get_metric_meta(mname)
-      if meta then
-        self.peer_meta_cache[mname] = meta
-      elseif grouped_max_slot[mname] == 0 then
-        meta = self.peer_meta_cache[mname]
-      end
       if meta then
         out_n = emit_metric_family(self, meta, grouped[mname], output, out_n)
       elseif (grouped_max_slot[mname] or 0) > 0 then
