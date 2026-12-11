@@ -1,6 +1,7 @@
 This is a simple integration test for nginx-lua-prometheus.
 
-The test builds and starts an nginx container with nginx-lua-prometheus.
+The test runs nginx-lua-prometheus with four workers in the official OpenResty
+container pinned in `test.sh`. Run `./test.sh` here with Docker and Go installed.
 Then a small Go program starts several concurrent HTTP clients sending
 requests to nginx in a loop for a predefined amount of time. After all requests
 are sent, the test collects metrics and compares request counters with the

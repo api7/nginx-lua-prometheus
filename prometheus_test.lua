@@ -1,6 +1,7 @@
 -- vim: ts=2:sw=2:sts=2:expandtab
 luaunit = require("luaunit")
 rex_pcre2 = require("rex_pcre2")
+package.loaded["resty.core.shdict"] = {has_atomic_ownership = true}
 
 -- Simple implementation of a nginx shared dictionary
 local SimpleDict = {}
@@ -119,6 +120,19 @@ function SimpleDict:expire(k, exptime)
   return true
 end
 
+function SimpleDict:compare_expire(k, value, exptime)
+  assert(exptime == nil, "the index releases locks without an expiration")
+  if type(value) ~= "string" then
+    return nil, "bad value type"
+  end
+  local e = self.dict and self.dict[k]
+  if not e or e.value ~= value or (e.expired and e.expired <= dict_now(self)) then
+    return nil, "lock ownership lost"
+  end
+  self.dict[k] = nil
+  return true
+end
+
 function SimpleDict:flush_all()
   if not self.dict then
     return
@@ -216,6 +230,9 @@ function Nginx.print(printed)
   end
 end
 Nginx.worker = {}
+function Nginx.worker.pid()
+  return 12345
+end
 function Nginx.worker.id()
   return 0
 end
@@ -2922,6 +2939,24 @@ function TestKeyIndex.testInit()
   luaunit.assertEquals(ngx.logs, nil)
 end
 
+function TestKeyIndex.testRequiresAtomicSharedDict()
+  local dict = setmetatable({compare_expire = false}, SimpleDict)
+  local new = require("prometheus_keys").new
+  local ok, err = pcall(new, dict)
+  luaunit.assertFalse(ok)
+  luaunit.assertStrContains(err, "compare_expire")
+  luaunit.assertNil(dict.dict)
+
+  dict.compare_expire = nil
+  local core = require("resty.core.shdict")
+  core.has_atomic_ownership = false
+  ok, err = pcall(new, dict)
+  core.has_atomic_ownership = true
+  luaunit.assertFalse(ok)
+  luaunit.assertStrContains(err, "compare_expire")
+  luaunit.assertNil(dict.dict)
+end
+
 function TestKeyIndex:testAdd()
   self.key_index:add("single", "eviction_err")
   luaunit.assertEquals(ngx.logs, nil)
@@ -2939,6 +2974,29 @@ function TestKeyIndex:testAdd()
   -- forcible eviction surfaces warning message
   local err = self.key_index:add("willnotfitv", "eviction_err")
   luaunit.assertStrContains(err, "eviction_err")
+end
+
+function TestKeyIndex:testReleaseOnlyRemovesItsOwnLock()
+  local d, index = self.dict, self.key_index
+  local owners = {}
+  d.compare_expire = function(dict, key, owner, exptime)
+    luaunit.assertEquals(key, index.lock_key)
+    luaunit.assertEquals(type(owner), "string")
+    luaunit.assertEquals(dict:get(key), owner)
+    luaunit.assertNil(exptime)
+    owners[#owners + 1] = owner
+    if #owners == 2 then
+      -- The previous lease has expired and another writer acquired the lock.
+      dict:set(key, "next writer", 5)
+    end
+    return SimpleDict.compare_expire(dict, key, owner, exptime)
+  end
+  luaunit.assertNil(index:add("first", "eviction"))
+  luaunit.assertNil(d:get(index.lock_key))
+  luaunit.assertNil(index:add("second", "eviction"))
+  luaunit.assertEquals(d:get(index.lock_key), "next writer")
+  luaunit.assertEquals(#owners, 2)
+  luaunit.assertNotEquals(owners[1], owners[2])
 end
 
 function TestKeyIndex:testRemove()

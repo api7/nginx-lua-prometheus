@@ -8,12 +8,11 @@ expose them on a separate web page to be pulled by
 
 ## Installation
 
-To use this library, you will need the [ngx_lua](
-https://github.com/openresty/lua-nginx-module) nginx module. You can either use
-a lua-enabled nginx-based server like [OpenResty](https://openresty.org/en/),
-or a regular nginx server with the module enabled: for example, on Debian 10 you
-can simply install `libnginx-mod-http-lua` (but please read the [known issues](
-#known-issues) if you use a later Debian version).
+Version 2.x requires [OpenResty 1.31.9.1](https://openresty.org/en/changelog-1031009.html)
+or later, or an Nginx build whose Lua module and `lua-resty-core` provide
+atomic `ngx.shared.DICT:compare_expire`. The series index uses this operation
+to release only the acquiring worker's lock. Initialization fails if the
+runtime lacks this capability.
 
 The library file - `prometheus.lua` - needs to be available in `LUA_PATH`. If
 this is the only Lua library you use, you can just point `lua_package_path` to

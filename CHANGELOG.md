@@ -10,6 +10,9 @@ of changes.
   with an ID-addressed structured `SeriesStore` and single-bucket discrete
   histograms.
 - Upgrade & behavior notes:
+  - The series index now requires atomic `ngx.shared.DICT:compare_expire`
+    (OpenResty 1.31.9.1 or an equivalent build). An expired lock owner can no
+    longer release a successor's lock.
   - **No in-place v1 -> v2 hot reload**: Upgrade via fresh process/container
     restarts without reusing a populated 1.x `lua_shared_dict`. If v2 is
     initialized on a reused dictionary containing v1 index keys, it invokes

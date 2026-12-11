@@ -10,6 +10,13 @@ local function new(prefix)
   return KeyIndex.new(d, prefix, 3600)
 end
 
+-- Schedule operations at a shared-dict boundary without replacing its storage.
+local function with_dict_hook(hook)
+  return setmetatable(hook, {__index = function(_, method)
+    return function(_, ...) return d[method](d, ...) end
+  end})
+end
+
 -- A fresh reader sees a revived series without allocating a second scan position.
 local writer = new("reader_")
 assert(not writer:add("target", "eviction", 0.01))
@@ -43,7 +50,7 @@ local injected = false
 local target_sid = d:get("boundary_\255Dtarget\0")
 assert(target_sid ~= nil, "missing boundary target sid")
 local target_lkey = "boundary_\255L" .. require("prometheus_resty_counter").encode_u48(target_sid)
-writer.dict = setmetatable({get = function(_, key)
+writer.dict = with_dict_hook({get = function(_, key)
   local value = d:get(key)
   if not injected and key == target_lkey then
     injected = true
@@ -53,8 +60,6 @@ writer.dict = setmetatable({get = function(_, key)
     assert(d:get(key) == nil, "lease did not expire")
   end
   return value
-end}, {__index = function(_, method)
-  return function(_, ...) return d[method](d, ...) end
 end})
 assert(not writer:add("target", "eviction", 60))
 writer.dict = d
@@ -207,7 +212,8 @@ assert(not data:find('writer_only_hist_bucket{instance_id="old"', 1, true))
 assert(data:find("\ntail 1\n", 1, true))
 
 -- Real multi-process OS worker revival isolation and cross-worker del() invalidation.
-if xw_revive_prom and ngx.worker.count and ngx.worker.count() >= 2 then
+do
+  assert(xw_revive_prom and ngx.worker.count() == 4, "index handoff tests require four workers")
   local xw_ctl = ngx.shared.xworker_metrics
   local function run_on_worker(wid, cmd)
     xw_ctl:delete("xw_ack_w" .. wid)
@@ -219,6 +225,25 @@ if xw_revive_prom and ngx.worker.count and ngx.worker.count() >= 2 then
     end
     error("timed out waiting for worker " .. wid .. " cmd " .. cmd)
   end
+
+  local index = new("handoff_")
+  local successor
+  index.dict = with_dict_hook({compare_expire = function(_, key, owner, ...)
+    assert(key == index.lock_key and d:get(key) == owner)
+    assert(d:compare_expire(key, owner, 0.001))
+    ngx.sleep(0.01)
+    local pid = run_on_worker((ngx.worker.id() + 1) % ngx.worker.count(), "take_index_lock")
+    assert(pid ~= ngx.worker.pid())
+    successor = tostring(pid)
+    return d:compare_expire(key, owner, ...)
+  end})
+  assert(not index:add("first", "eviction"))
+  assert(successor and d:get(index.lock_key) == successor, "stale owner released its successor's lock")
+  assert(d:compare_expire(index.lock_key, successor))
+  index.dict = d
+  assert(not index:add("second", "eviction"))
+  assert(d:get(index.lock_key) == nil, "current owner failed to release the lock")
+
   local pid0 = run_on_worker(0, "w0_seed_and_buffer")
   local pid1 = run_on_worker(1, "w1_upgrade_perm")
   assert(pid0 ~= pid1, "expected distinct OS worker PIDs")

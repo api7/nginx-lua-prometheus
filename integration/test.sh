@@ -3,34 +3,20 @@
 set -x -e -u -o pipefail
 
 base_dir="$(cd "$(dirname "$0")"; pwd -P)"
-container_name="nginx_lua_prometheus_integration_test_nginx"
-image_name="${container_name}_image"
+openresty_version=1.31.9.1
+image="openresty/openresty:${openresty_version}-2-bookworm@sha256:4e9c3324d331ce8ddb5359c7573db3415cbc539cfc65017b11ebcf1547483824"
 
 cd "${base_dir}"
 
-docker build -t ${image_name} .
-
-function nginx_logs {
-  docker logs ${container_name} || true
-  # Debian has nginx compiled with --error-log-path=/var/log/nginx/error.log
-  # so some early messages might be logged there.
-  docker exec ${container_name} cat /var/log/nginx/error.log || true
-}
-
+container=$(docker run -d -p 127.0.0.1:18001:18001 -p 127.0.0.1:18002:18002 \
+  -v "${base_dir}/../:/nginx-lua-prometheus:ro" "${image}" \
+  openresty -c /nginx-lua-prometheus/integration/nginx.conf)
 function cleanup {
-  docker rm -f ${container_name} || true
+  docker logs --tail 30 "${container}" || true
+  docker rm -f "${container}" >/dev/null
 }
-cleanup
 trap cleanup EXIT
 
-docker run -d --name ${container_name} -p 18001:18001 -p 18002:18002 \
-  -v "${base_dir}/../:/nginx-lua-prometheus" ${image_name} \
-  nginx -c /nginx-lua-prometheus/integration/nginx.conf
-
-RC=0
-go run test.go || RC=$?
-
-nginx_logs 2>&1 | tail -30
-
-echo Exiting with code $RC
-exit $RC
+version=$(docker exec "${container}" openresty -v 2>&1)
+[[ "${version}" == "nginx version: openresty/${openresty_version}" ]]
+go run test.go

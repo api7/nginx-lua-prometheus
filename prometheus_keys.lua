@@ -48,11 +48,8 @@ SeriesStore.REMOVE_EXPIRED_KEYS_YIELD_EVERY = REMOVE_EXPIRED_KEYS_YIELD_EVERY
 local lock_seq = 0
 
 local function next_lock_token()
-  lock_seq = (lock_seq % 67108864) + 1
-  local w = (ngx.worker and ngx.worker.pid and ngx.worker.pid())
-    or (ngx.worker and ngx.worker.id and ngx.worker.id())
-    or 0
-  return (w % 65536) * 134217728 + lock_seq
+  lock_seq = lock_seq + 1
+  return ngx.worker.pid() .. ":" .. lock_seq
 end
 
 local function normalize_exptime(exptime)
@@ -235,14 +232,12 @@ local function acquire_lock(self, timeout_sec, non_evicting)
 end
 
 local function release_lock(self, token)
-  local expected = token or self._lock_token
-  local dict = self.dict
-  local lock_key = self.lock_key
-  if expected ~= nil and dict:get(lock_key) == expected then
-    if self._lock_token == expected then
-      self._lock_token = nil
-    end
-    dict:delete(lock_key)
+  local ok, err = self.dict:compare_expire(self.lock_key, token)
+  if self._lock_token == token then
+    self._lock_token = nil
+  end
+  if not ok and err ~= "lock ownership lost" then
+    ngx.log(ngx.ERR, "failed to release series index lock: ", err)
   end
 end
 
@@ -701,6 +696,10 @@ end
 function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
                          auto_flush_expired, watermark_free_ratio, on_full_callback,
                          error_metric_name, full_err_msg)
+  if type(shared_dict.compare_expire) ~= "function"
+     or not require("resty.core.shdict").has_atomic_ownership then
+    error("SeriesStore requires atomic ngx.shared.DICT:compare_expire (OpenResty 1.31.9.1 or later)", 2)
+  end
   local self = setmetatable({}, SeriesStore)
   prefix = prefix or "__ngx_prom__"
   if type(prefix) ~= "string" or #prefix > 65000 then
