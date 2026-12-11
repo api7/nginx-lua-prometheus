@@ -798,6 +798,9 @@ local function flush_deferred_series(parent)
   if is_non_yield_request_phase() then
     return
   end
+  if parent.key_index.error_name_pending then
+    parent.key_index:error_names()
+  end
   local phase = ngx.get_phase and ngx.get_phase() or nil
   if parent._flushing_deferred then
     if parent._flush_owner == coroutine.running() or not (phase and can_yield_phases[phase]) then
@@ -1362,6 +1365,7 @@ function Prometheus.init(dict_name, options_or_prefix)
 
   self:counter(self.error_metric_name, "Number of nginx-lua-prometheus errors")
   self.dict:incr(self.error_metric_name, 0, 0)
+  self.key_index:error_names()
 
   if ngx.get_phase() == "init_worker" then
     self:init_worker(self.sync_interval)
@@ -1750,6 +1754,28 @@ function Prometheus:metric_data(options)
       else
         out_n = emit_metric_family(
           self, { name = mname, typ = nil, help = nil }, grouped[mname], output, out_n)
+      end
+    end
+  end
+
+  -- A peer's built-in error is a bare sample in the reader's namespace.
+  -- An ordinary metric with the same series name already occupies that sample.
+  for name in store:error_names():gmatch("[^\n]+") do
+    if name ~= self.error_metric_name then
+      local indices = grouped_idx_by_lsuf[name]
+      local stem = name:match("^(.*)_count$") or name:match("^(.*)_sum$")
+      local hist = stem and grouped_idx_by_lsuf[stem]
+      local collision = indices and (indices[""] or indices["{}"])
+      if hist and (hist[""] or hist["{}"]) then
+        local meta = store:get_metric_meta(stem)
+        collision = collision or (meta and meta.typ == TYPE_HISTOGRAM)
+      end
+      if not collision then
+        local value = dict:get(name)
+        if value ~= nil then
+          out_n = out_n + 1
+          output[out_n] = prefix .. name .. " " .. tostring(value) .. "\n"
+        end
       end
     end
   end

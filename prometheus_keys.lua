@@ -154,13 +154,14 @@ local function log_ctl_write(op_desc, ok, err, forcible)
   end
 end
 
-local function acquire_lock(self, timeout_sec)
+local function acquire_lock(self, timeout_sec, non_evicting)
   local dict = self.dict
   local lock_key = self.lock_key
   local token = next_lock_token()
+  local add = non_evicting and dict.safe_add or dict.add
 
   local function try_lock()
-    local ok, err, forcible = dict:add(lock_key, token, 5)
+    local ok, err, forcible = add(dict, lock_key, token, 5)
     if ok then
       if forcible then
         ngx.log(ngx.ERR, "acquiring index lock in shdict caused lru eviction")
@@ -2160,6 +2161,48 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
   return nil
 end
 
+-- These directories only grow. Keep the longest snapshot readable while a
+-- larger shdict string is allocated: replacing the old key can lose it on OOM.
+local function read_error_names(self)
+  local key = self.kp .. "E"
+  local first = self.dict:get(key) or "\n"
+  local second = self.dict:get(key .. "2") or "\n"
+  if #first >= #second then
+    return first, key .. "2"
+  end
+  return second, key
+end
+
+function SeriesStore:error_names()
+  local names = read_error_names(self)
+  local own = self.error_metric_name
+  if own and not names:find("\n" .. own .. "\n", 1, true) then
+    local token = acquire_lock(self, nil, true)
+    if token then
+      local next_key
+      names, next_key = read_error_names(self)
+      if not names:find("\n" .. own .. "\n", 1, true) then
+        local updated = names .. own .. "\n"
+        if self.schema_pending then
+          self.schema_pending = not initialize_schema_locked(self, token)
+        end
+        local ok = not self.schema_pending and self.dict:safe_set(next_key, updated)
+        self.error_name_pending = not ok
+        names = updated
+      else
+        self.error_name_pending = false
+      end
+      release_lock(self, token)
+    else
+      self.error_name_pending = true
+      names = names .. own .. "\n"
+    end
+  else
+    self.error_name_pending = false
+  end
+  return names
+end
+
 function SeriesStore:list()
   local dict = self.dict
   local kp = self.kp
@@ -2185,6 +2228,11 @@ function SeriesStore:list()
           end
         end
       end
+    end
+  end
+  for name in self:error_names():gmatch("[^\n]+") do
+    if not seen_keys[name] then
+      out[#out + 1] = name
     end
   end
   return out

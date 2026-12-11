@@ -387,6 +387,55 @@ function TestPrometheus:testErrorMetricLabels()
   luaunit.assertEquals(ngx.logs, nil)
 end
 
+function TestPrometheus.testPeerErrorNamesAndLabels()
+  local lib = require("prometheus")
+  local a = lib.init("metrics", {prefix = "reader_"})
+  local b = lib.init("metrics", {error_metric_name = "other_errors"})
+  lib.init("metrics", {error_metric_name = "other_errors"})
+  b:log_error("diagnostic")
+  local names = a.key_index:list()
+  table.sort(names)
+  luaunit.assertEquals(names, {"nginx_metric_errors_total", "other_errors"})
+  luaunit.assertEquals(a:stats().active_series, 0)
+  local options = {error_metric_labels = {zone = "one"}}
+  local samples = parse_samples(a, options)
+  luaunit.assertEquals(samples.reader_other_errors, 1)
+  luaunit.assertEquals(samples['reader_nginx_metric_errors_total{zone="one"}'], 0)
+  options.label_filter = {name = "zone", value = "two"}
+  luaunit.assertEquals(parse_samples(a, options), {reader_other_errors = 1})
+  luaunit.assertEquals(table.concat(a:metric_data(options)), "reader_other_errors 1\n")
+  a:gauge("other_errors"):set(11)
+  luaunit.assertEquals(parse_samples(a).reader_other_errors, 11)
+end
+
+function TestPrometheus:testPeerErrorNamesSurviveFailedRegistration()
+  local lib, a, dict = require("prometheus"), self.p, self.dict
+  local b = lib.init("metrics", {error_metric_name = "other_errors"})
+  b:log_error("diagnostic")
+  local save = dict.safe_set
+  dict.safe_set = function(sd, key, value, ...)
+    if type(value) == "string" and value:find("\nfull_errors\n", 1, true) then
+      -- OpenResty can remove the old string before a larger allocation fails.
+      sd:delete(key)
+      return nil, "no memory"
+    end
+    return save(sd, key, value, ...)
+  end
+  local c = lib.init("metrics", {error_metric_name = "full_errors"})
+  luaunit.assertEquals(parse_samples(a).other_errors, 1)
+  dict.safe_set = save
+  c._counter:sync()
+  luaunit.assertEquals(parse_samples(a).full_errors, 0)
+
+  assert(dict:add(a.key_index.lock_key, 1234, 5))
+  local d = lib.init("metrics", {error_metric_name = "busy_errors"})
+  luaunit.assertEquals(parse_samples(a).other_errors, 1)
+  dict:delete(a.key_index.lock_key)
+  d._counter:sync()
+  luaunit.assertEquals(parse_samples(a).busy_errors, 0)
+  luaunit.assertEquals(a:stats().active_series, 0)
+end
+
 function TestPrometheus:testInvalidErrorMetricLabels()
   self.counter1:inc(3)
   local cases = {
