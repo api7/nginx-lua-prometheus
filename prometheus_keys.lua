@@ -40,6 +40,7 @@ local MAX_SHDICT_KEY_LEN = 65535
 local MAX_EXPTIME = 4294967296
 local NON_YIELD_LOCK_ATTEMPTS = 8
 local RECLAIM_LOCK_BATCH_SIZE = 32
+local MAX_SHAPE_CATCHUP_BATCHES = 8
 local FINGERPRINT_BLOCK_SIZE = 64
 local UNKNOWN_FINGERPRINTS = string.rep("\0", FINGERPRINT_BLOCK_SIZE)
 SeriesStore.REMOVE_EXPIRED_KEYS_YIELD_EVERY = REMOVE_EXPIRED_KEYS_YIELD_EVERY
@@ -351,9 +352,9 @@ end
 -- SIDs while the position scan yields. Close that gap under the publication lock.
 local ERR_META_CHANGED = "metric metadata changed during cleanup"
 
-local function finish_shape_cleanup(self, name, previous, cutoff)
+local function cleanup_shape_batch(self, name, previous, cutoff, timeout)
   local mkey = self.kp .. "M" .. name
-  local token, err, forced = acquire_lock(self, 2)
+  local token, err, forced = acquire_lock(self, timeout)
   if not token then
     return nil, err, forced
   end
@@ -362,17 +363,14 @@ local function finish_shape_cleanup(self, name, previous, cutoff)
     err = ERR_META_CHANGED
   elseif not latest or latest < cutoff then
     err = "missing series ID high-water mark"
-  elseif latest - cutoff > RECLAIM_LOCK_BATCH_SIZE then
-    -- Retry against a fresh position snapshot instead of chasing unbounded
-    -- SID allocations by unrelated families.
-    err = "too many new series during metric layout change"
   end
   if err then
     release_lock(self, token)
     return nil, err, forced
   end
   local removed = false
-  for sid = cutoff + 1, latest do
+  local stop = math_min(latest, cutoff + RECLAIM_LOCK_BATCH_SIZE)
+  for sid = cutoff + 1, stop do
     local sb = encode_u48(sid)
     local record = self.dict:get(self.kp .. "S" .. sb)
     if record and matches_removal(self, sb, record, name, previous == nil) then
@@ -389,7 +387,33 @@ local function finish_shape_cleanup(self, name, previous, cutoff)
       return nil, verr, forced
     end
   end
-  return token, nil, forced
+  return token, nil, forced, stop, latest
+end
+
+local function finish_shape_cleanup(self, name, previous, cutoff, pending)
+  local deadline = ngx.now() + 2
+  local forced = false
+  local can_yield = ngx.get_phase and can_yield_phases[ngx.get_phase()]
+  for batch = 1, MAX_SHAPE_CATCHUP_BATCHES do
+    local timeout = deadline - ngx.now()
+    if timeout <= 0 then
+      return nil, "lock timeout", forced
+    end
+    local token, err, evicted, stop, latest = cleanup_shape_batch(self, name, previous, cutoff, timeout)
+    forced = forced or evicted
+    if not token or stop == latest then
+      return token, err, forced
+    end
+    cutoff = stop
+    if pending then
+      pending.cleanup_cursor = math_max(cutoff, pending.cleanup_cursor or 0)
+    end
+    release_lock(self, token)
+    if can_yield and batch < MAX_SHAPE_CATCHUP_BATCHES then
+      ngx.sleep(0)
+    end
+  end
+  return nil, "too many new series during metric layout change", forced
 end
 
 -- Packs/unpacks shared metric family metadata ("<kp>M<metric_name>") so peer
@@ -439,7 +463,7 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     if current == buf then
       return true
     end
-    if retry and (current or false) ~= pending.previous then
+    if pending and (current or false) ~= pending.previous then
       pending.retired = "Metric registration was superseded for " .. metric_name
       return false, nil, pending.retired
     end
@@ -524,9 +548,22 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     return false, cutoff_sid, "Failed to acquire series index lock: lock timeout"
   end
 
+  -- Resume this descriptor's verified range. When many unused IDs remain
+  -- but few positions exist, one fresh position scan can skip those gaps.
+  local progress = pending and pending.previous == (existing or false) and pending
+  local cursor = progress and progress.cleanup_cursor
+  if cursor and not progress.rescanned and cutoff_sid - cursor > self:get_max_pos(true) then
+    progress.rescanned = true
+    cursor = nil
+  end
   release_lock(self, locked)
   report_meta_capacity(f_lock, nil, f_lock)
-  local rerr = self:remove_metric(metric_name, cutoff_sid, 2, nil, existing == nil, nil, retry and pending)
+  local rerr
+  if cursor then
+    cutoff_sid = cursor
+  else
+    rerr = self:remove_metric(metric_name, cutoff_sid, 2, nil, existing == nil, nil, existing or false)
+  end
   if rerr then
     if rerr == ERR_META_CHANGED then
       return metadata_changed(dict:get(mkey))
@@ -535,9 +572,12 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
       metric_name .. ": " .. tostring(rerr))
     return false, cutoff_sid, tostring(rerr)
   end
-  local locked2, lerr2, f_lock2 = finish_shape_cleanup(self, metric_name, existing, cutoff_sid)
+  if progress then
+    progress.cleanup_cursor = math_max(cutoff_sid, progress.cleanup_cursor or 0)
+  end
+  local locked2, lerr2, f_lock2 = finish_shape_cleanup(self, metric_name, existing, cutoff_sid, progress)
   if not locked2 then
-    if retry and lerr2 == ERR_META_CHANGED then
+    if lerr2 == ERR_META_CHANGED then
       return metadata_changed(dict:get(mkey))
     end
     ngx.log(ngx.ERR, "failed to finish metric shape change for ", metric_name, ": ", tostring(lerr2))
@@ -2037,7 +2077,7 @@ function SeriesStore:remove(full_key, err_msg_lru_eviction)
 end
 
 function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
-                                   err_msg_lru_eviction, preserve_empty, expected_metric, pending)
+                                   err_msg_lru_eviction, preserve_empty, expected_metric, expected_descriptor)
   local dict = self.dict
   local kp = self.kp
   local max_pos = self:get_max_pos()
@@ -2078,7 +2118,7 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
       return lock_err or "lock timeout"
     end
     any_forcible = any_forcible or f_lock
-    if pending and (dict:get(kp .. "M" .. metric_name) or false) ~= pending.previous then
+    if expected_descriptor ~= nil and (dict:get(kp .. "M" .. metric_name) or false) ~= expected_descriptor then
       release_lock(self, locked)
       return ERR_META_CHANGED
     end

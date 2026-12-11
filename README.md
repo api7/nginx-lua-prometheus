@@ -109,8 +109,9 @@ section of nginx configuration.
   * `lookup_max_size` (number): maximum size of each generation in the
     two-generation per-metric worker lookup cache (`hot` and `cold`). Defaults
     to 4096 (up to 8192 cached series across both generations per metric per
-    worker). Active series in the `cold` generation are promoted to `hot` on
-    access without touching `lua_shared_dict` or wiping the active working set.
+    worker). A lookup reads the shared deletion version to invalidate stale
+    entries. A hit in the `cold` generation promotes the entry to `hot` in the
+    worker's local cache.
   * `watermark_free_ratio` (number): fraction of `lua_shared_dict` capacity
     reserved as an admission threshold before rejecting brand-new series
     registrations (`0` disables the watermark check). Defaults to `0.05` (5%,

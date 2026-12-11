@@ -2041,25 +2041,34 @@ function TestPrometheus:testPendingHandleCannotDeleteSameTypePeer()
   end
 end
 
-function TestPrometheus:testPendingCleanupRechecksDescriptorBeforeDeleting()
-  self.p:gauge("pending_cleanup", "Old"):set(7)
-  local pending_owner = require("prometheus").init("metrics")
+function TestPrometheus:testShapeCleanupRechecksDescriptorBeforeDeleting()
+  local owner = require("prometheus").init("metrics")
   local current = require("prometheus").init("metrics")
-  local phase = ngx.get_phase
-  ngx.get_phase = function() return "log" end
-  local counter = pending_owner:counter("pending_cleanup")
-  ngx.get_phase = phase
-  luaunit.assertFalse(counter._meta_synced)
-  local store = pending_owner.key_index
-  local remove = store.remove_metric
-  store.remove_metric = function(s, ...)
-    s.remove_metric = remove
-    current:gauge("pending_cleanup", "Current"):set(9)
-    return remove(s, ...)
+  for _, attempt in ipairs({"initial", "retry"}) do
+    local name = attempt .. "_cleanup"
+    self.p:gauge(name, "Old"):set(7)
+    local counter
+    if attempt == "retry" then
+      local phase = ngx.get_phase
+      ngx.get_phase = function() return "log" end
+      counter = owner:counter(name)
+      ngx.get_phase = phase
+      luaunit.assertFalse(counter._meta_synced)
+    end
+    local store = owner.key_index
+    local remove = store.remove_metric
+    store.remove_metric = function(s, ...)
+      s.remove_metric = remove
+      current:gauge(name, "Current"):set(9)
+      return remove(s, ...)
+    end
+    if not counter then
+      counter = owner:counter(name)
+    end
+    counter:inc(4)
+    luaunit.assertEquals(parse_samples(current)[name], 9)
+    luaunit.assertStrContains(table.concat(owner:metric_data()), "# HELP " .. name .. " Current\n")
   end
-  counter:inc(4)
-  luaunit.assertEquals(parse_samples(current).pending_cleanup, 9)
-  luaunit.assertStrContains(table.concat(pending_owner:metric_data()), "# HELP pending_cleanup Current\n")
 end
 
 function TestPrometheus:testExplicitRegistrationRecoversEvictedDescriptor()
@@ -2192,6 +2201,53 @@ function TestPrometheus:testBusyHistogramLayoutChangeRetriesWithNewCutoff()
   luaunit.assertEquals(store:get_metric_meta("busy_layout").le_suffixes[1], 'le="1"}')
   new:observe(5)
   luaunit.assertEquals(parse_samples(peer)['busy_layout_bucket{le="10"}'], 1)
+end
+
+function TestPrometheus:testLayoutChangeCatchesUpAcrossSidBatches()
+  local old = self.p:histogram("busy_tail", nil, {"k"}, {1})
+  old:observe(5, {"before"})
+  local unrelated = self.p:gauge("other_tail", nil, {"k"})
+  local peer = require("prometheus").init("metrics")
+  local store = peer.key_index
+  local remove = store.remove_metric
+  store.remove_metric = function(index, ...)
+    local err = remove(index, ...)
+    for i = 1, 33 do
+      unrelated:set(1, {i})
+    end
+    old:observe(5, {"late"})
+    return err
+  end
+  local replacement = peer:histogram("busy_tail", nil, {"k"}, {10})
+  store.remove_metric = remove
+  luaunit.assertTrue(replacement._meta_synced)
+  replacement:observe(5, {"active"})
+  local samples = parse_samples(peer)
+  luaunit.assertNil(samples['busy_tail_count{k="late"}'])
+  luaunit.assertEquals(samples['busy_tail_bucket{k="active",le="10"}'], 1)
+  luaunit.assertEquals(samples['other_tail{k="33"}'], 1)
+end
+
+function TestPrometheus:testLargeLayoutCatchUpResumesWithoutScanningPositionsAgain()
+  local unrelated = self.p:gauge("prior_tail", nil, {"k"})
+  for i = 1, 400 do
+    unrelated:set(i, {i})
+  end
+  local peer = require("prometheus").init("metrics")
+  local store = peer.key_index
+  local scans, remove = 0, store.remove_metric
+  store.remove_metric = function(index, ...)
+    scans = scans + 1
+    local err = remove(index, ...)
+    assert(self.dict:incr(index.next_sid_key, 300))
+    return err
+  end
+  local g = peer:gauge("first_write_after_churn")
+  luaunit.assertFalse(g._meta_synced)
+  g:set(5)
+  store.remove_metric = remove
+  luaunit.assertEquals(scans, 1)
+  luaunit.assertEquals(parse_samples(peer).first_write_after_churn, 5)
 end
 
 function TestPrometheus:testBucketLabelsRoundTripAdjacentDoubles()
