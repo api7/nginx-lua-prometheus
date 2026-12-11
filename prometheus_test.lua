@@ -1986,6 +1986,82 @@ function TestPrometheus:testRetiredMetricTypesCannotWriteReplacement()
   luaunit.assertNil(self.dict:get('\255Dgauge_to_hist\0{k="late"}'))
 end
 
+function TestPrometheus:testPendingRegistrationCannotReplaceLaterDeclaration()
+  self.gauge1:set(1) -- A fresh family in log phase has to defer its directory scan.
+  local original_phase = ngx.get_phase
+  local active = require("prometheus").init("metrics")
+  for _, path in ipairs({"scrape", "first_write", "lock", "target"}) do
+    local name = "pending_decl_" .. path
+    ngx.get_phase = function() return "log" end
+    local pending = self.p:counter(name)
+    ngx.get_phase = original_phase
+    luaunit.assertFalse(pending._meta_synced)
+    if path == "target" then
+      active:counter(name):inc(7)
+    elseif path == "lock" then
+      local add = self.dict.add
+      self.dict.add = function(d, key, ...)
+        if key == active.key_index.lock_key then
+          d.add = add
+          active:gauge(name):set(7)
+        end
+        return add(d, key, ...)
+      end
+    else
+      active:gauge(name):set(7)
+    end
+    if path == "scrape" then
+      self.p:metric_data()
+    else
+      pending:inc(3)
+    end
+    local raw = table.concat(self.p:metric_data())
+    local typ = path == "target" and "counter" or "gauge"
+    luaunit.assertStrContains(raw, "# TYPE " .. name .. " " .. typ .. "\n")
+    luaunit.assertEquals(parse_samples(active)[name], path == "target" and 10 or 7)
+  end
+end
+
+function TestPrometheus:testPendingHandleCannotDeleteSameTypePeer()
+  self.gauge1:set(1)
+  local active = require("prometheus").init("metrics")
+  local phase = ngx.get_phase
+  for _, op in ipairs({"del", "reset"}) do
+    local name = "pending_" .. op
+    ngx.get_phase = function() return "log" end
+    local pending = self.p:gauge(name, "Pending")
+    ngx.get_phase = phase
+    luaunit.assertFalse(pending._meta_synced)
+    active:gauge(name, "Current"):set(7)
+    if op == "del" then
+      pending:set(999) -- Retire the declaration before deleting the series.
+    end
+    pending[op](pending)
+    luaunit.assertEquals(parse_samples(active)[name], 7)
+  end
+end
+
+function TestPrometheus:testPendingCleanupRechecksDescriptorBeforeDeleting()
+  self.p:gauge("pending_cleanup", "Old"):set(7)
+  local pending_owner = require("prometheus").init("metrics")
+  local current = require("prometheus").init("metrics")
+  local phase = ngx.get_phase
+  ngx.get_phase = function() return "log" end
+  local counter = pending_owner:counter("pending_cleanup")
+  ngx.get_phase = phase
+  luaunit.assertFalse(counter._meta_synced)
+  local store = pending_owner.key_index
+  local remove = store.remove_metric
+  store.remove_metric = function(s, ...)
+    s.remove_metric = remove
+    current:gauge("pending_cleanup", "Current"):set(9)
+    return remove(s, ...)
+  end
+  counter:inc(4)
+  luaunit.assertEquals(parse_samples(current).pending_cleanup, 9)
+  luaunit.assertStrContains(table.concat(pending_owner:metric_data()), "# HELP pending_cleanup Current\n")
+end
+
 function TestPrometheus:testExplicitRegistrationRecoversEvictedDescriptor()
   local Prometheus = require("prometheus")
   local old = self.p:gauge("lost_descriptor", "Retired", {"k"})

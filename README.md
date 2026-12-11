@@ -136,6 +136,8 @@ section of nginx configuration.
     the metric again. Ensure workers using older configurations have finished
     registering metrics. Registration discards that family's previous samples
     because their type or bucket boundaries can no longer be verified.
+    If registration is deferred, its retry preserves any different descriptor
+    another worker has published in the meantime.
     If a worker runs out of space allocating a histogram bucket during sync,
     it drops that series' buffered observations for the current batch and logs
     the error. Its sum and bucket counts keep their previous values. Other

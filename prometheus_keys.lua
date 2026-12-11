@@ -315,6 +315,10 @@ function SeriesStore:metric_layout_error(name, expected)
   if not expected then
     return nil -- Raw KeyIndex entries have no registered metric type.
   end
+  if expected._pending_meta then
+    -- This handle has never published its descriptor or acquired a series.
+    return expected._pending_meta.retired or ("Metric registration is pending for " .. name)
+  end
   local raw = self.dict:get(self.kp .. "M" .. name)
   if not raw then
     return "Missing shared metric metadata for " .. name .. "; register it again from the current configuration"
@@ -345,6 +349,8 @@ end
 
 -- Called only on a layout change. A draining worker can create more old-layout
 -- SIDs while the position scan yields. Close that gap under the publication lock.
+local ERR_META_CHANGED = "metric metadata changed during cleanup"
+
 local function finish_shape_cleanup(self, name, previous, cutoff)
   local mkey = self.kp .. "M" .. name
   local token, err, forced = acquire_lock(self, 2)
@@ -353,7 +359,7 @@ local function finish_shape_cleanup(self, name, previous, cutoff)
   end
   local latest = last_issued_sid(self)
   if self.dict:get(mkey) ~= previous then
-    err = "metric metadata changed during cleanup"
+    err = ERR_META_CHANGED
   elseif not latest or latest < cutoff then
     err = "missing series ID high-water mark"
   elseif latest - cutoff > RECLAIM_LOCK_BATCH_SIZE then
@@ -388,7 +394,7 @@ end
 
 -- Packs/unpacks shared metric family metadata ("<kp>M<metric_name>") so peer
 -- Prometheus instances sharing a dict can render metrics they did not register.
-function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_only)
+function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_only, pending)
   local dict = self.dict
   local mkey = self.kp .. "M" .. metric_name
   if #mkey > MAX_SHDICT_KEY_LEN
@@ -396,6 +402,10 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     return true
   end
   local existing = dict:get(mkey)
+  local retry = pending and pending.previous ~= nil
+  if pending and not retry then
+    pending.previous = existing or false
+  end
   if warm_only and existing ~= nil then
     return true
   end
@@ -424,6 +434,16 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     .. SeriesStore.pack_bucket_layout(le_suffixes)
   if existing == buf then
     return true
+  end
+  local function metadata_changed(current)
+    if current == buf then
+      return true
+    end
+    if retry and (current or false) ~= pending.previous then
+      pending.retired = "Metric registration was superseded for " .. metric_name
+      return false, nil, pending.retired
+    end
+    return false, nil, ERR_META_CHANGED
   end
   local function report_meta_capacity(f, err_str, count_err)
     if not warm_only and (f or err_str == "no memory") then
@@ -457,6 +477,10 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     release_lock(self, locked)
     report_meta_capacity(f_lock, nil, f_lock)
     return true
+  end
+  if retry and (existing or false) ~= pending.previous then
+    release_lock(self, locked)
+    return metadata_changed(existing)
   end
   -- An evicted descriptor leaves no proof of a scalar's type or histogram's bounds.
   local wipe_old = existing == nil and self:get_max_pos(true) > 0
@@ -502,14 +526,20 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
 
   release_lock(self, locked)
   report_meta_capacity(f_lock, nil, f_lock)
-  local rerr = self:remove_metric(metric_name, cutoff_sid, 2, nil, existing == nil)
+  local rerr = self:remove_metric(metric_name, cutoff_sid, 2, nil, existing == nil, nil, retry and pending)
   if rerr then
+    if rerr == ERR_META_CHANGED then
+      return metadata_changed(dict:get(mkey))
+    end
     ngx.log(ngx.ERR, "failed to clean old series on metric shape change for " ..
       metric_name .. ": " .. tostring(rerr))
     return false, cutoff_sid, tostring(rerr)
   end
   local locked2, lerr2, f_lock2 = finish_shape_cleanup(self, metric_name, existing, cutoff_sid)
   if not locked2 then
+    if retry and lerr2 == ERR_META_CHANGED then
+      return metadata_changed(dict:get(mkey))
+    end
     ngx.log(ngx.ERR, "failed to finish metric shape change for ", metric_name, ": ", tostring(lerr2))
     report_meta_capacity(f_lock2, lerr2, false)
     local err = lerr2 == "lock timeout" and "Failed to acquire series index lock: lock timeout"
@@ -2007,7 +2037,7 @@ function SeriesStore:remove(full_key, err_msg_lru_eviction)
 end
 
 function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
-                                   err_msg_lru_eviction, preserve_empty, expected_metric)
+                                   err_msg_lru_eviction, preserve_empty, expected_metric, pending)
   local dict = self.dict
   local kp = self.kp
   local max_pos = self:get_max_pos()
@@ -2048,6 +2078,10 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
       return lock_err or "lock timeout"
     end
     any_forcible = any_forcible or f_lock
+    if pending and (dict:get(kp .. "M" .. metric_name) or false) ~= pending.previous then
+      release_lock(self, locked)
+      return ERR_META_CHANGED
+    end
     local end_i = math_min(start_i + batch_size - 1, total)
     for idx = start_i, end_i do
       local sid = to_delete[idx]

@@ -414,6 +414,21 @@ local function get_live_overflow_entry(parent, metric)
   return metric._overflow_entry, err or ERR_MSG_LRU_EVICTION
 end
 
+local function retry_metric_registration(metric)
+  local pending = metric._pending_meta
+  if pending.retired then
+    return false, pending.retired
+  end
+  local synced, _, err = metric._store:put_metric_meta(
+    metric.name, metric.typ, metric.help, metric.le_suffixes, false, pending)
+  if synced then
+    metric._meta_synced = true
+    metric._pending_meta = nil
+    ensure_overflow_entry(metric.parent, metric)
+  end
+  return synced, err
+end
+
 -- Resolves (metric, ckey, label_suffix or label_values) -> worker-cached series handle:
 --   entry = { sid, sid_bytes, vkey0, skey, check_at, lease_until, is_overflow }
 local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
@@ -568,17 +583,15 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
 
   local label_suffix = pre_label_suffix or format_label_suffix(self.label_names, label_values)
   if not self.is_error_metric and self._meta_synced == false then
-    if self.typ ~= TYPE_GAUGE and can_defer_on_lock_timeout(ERR_LOCK_TIMEOUT) then
+    if not self._pending_meta.retired and self.typ ~= TYPE_GAUGE
+        and can_defer_on_lock_timeout(ERR_LOCK_TIMEOUT) then
       return nil, ERR_LOCK_TIMEOUT, ckey, label_suffix
     end
-    local synced, _, meta_err = store:put_metric_meta(
-      self.name, self.typ, self.help, self.le_suffixes)
+    local synced, meta_err = retry_metric_registration(self)
     if not synced then
       return nil, meta_err or ("Failed to sync metric metadata for " .. self.name),
         ckey, label_suffix
     end
-    self._meta_synced = true
-    ensure_overflow_entry(parent, self)
   end
 
   if parent.on_full == "overflow" and self.label_count > 0
@@ -709,21 +722,17 @@ local function sync_unsynced_meta(self)
   if not self._has_unsynced_meta or is_non_yield_request_phase() then
     return
   end
-  local store = self.key_index
   local still_unsynced = false
   for _, mname in ipairs(self.metric_order) do
     local m = self.registry[mname]
-    if m and not m.is_error_metric and m._meta_synced == false then
-      local synced, _, meta_err = store:put_metric_meta(
-        m.name, m.typ, m.help, m.le_suffixes)
-      if synced then
-        m._meta_synced = true
-        ensure_overflow_entry(self, m)
-      else
+    local pending = m and m._pending_meta
+    if pending and not pending.retired then
+      local synced, meta_err = retry_metric_registration(m)
+      if not synced then
         if meta_err == "no memory" then
           self.dict:incr(self.error_metric_name, 1, 0)
         end
-        still_unsynced = true
+        still_unsynced = still_unsynced or not pending.retired
       end
     end
   end
@@ -1226,10 +1235,12 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
   end
 
   if name ~= self.error_metric_name then
+    local pending = {}
     local synced, _, meta_err =
-      self.key_index:put_metric_meta(name, typ, help, le_suffixes)
+      self.key_index:put_metric_meta(name, typ, help, le_suffixes, false, pending)
     metric._meta_synced = (synced == true)
     if not synced then
+      metric._pending_meta = pending
       if meta_err == "no memory" then
         self.dict:incr(self.error_metric_name, 1, 0)
       end
