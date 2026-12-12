@@ -1933,29 +1933,14 @@ end
 function SeriesStore:get_or_create(metric_name, label_suffix, max_slot, exptime,
                                    err_msg_lru_eviction, max_series, prealloc_slot0,
                                    bypass_watermark, expected_metric)
-  local sid, sid_bytes, lerr, revived =
-    self:lookup_sid(metric_name, label_suffix, max_slot, exptime, prealloc_slot0, expected_metric)
-  if lerr then
-    local full_err = lerr
-    if lerr == "no memory" or lerr == "lru eviction" then
-      full_err = report_eviction(self, err_msg_lru_eviction) .. ": " .. lerr
-    end
-    return sid, sid_bytes, full_err, revived
+  local normalized, err = normalize_exptime(exptime)
+  if err then
+    return nil, nil, err
   end
-  if sid then
-    return sid, sid_bytes, nil, revived
-  end
-  local spec = {
-    metric_name = metric_name,
-    label_suffix = label_suffix,
-    max_slot = max_slot,
-    max_series = max_series,
-    prealloc_slot0 = prealloc_slot0,
-    bypass_watermark = bypass_watermark,
-    expected_metric = expected_metric,
-  }
-  local err = self:add(spec, err_msg_lru_eviction, exptime)
-  return spec.sid, spec.sid_bytes, err, spec.revived
+  -- register_series_internal already checks D and the layout before locking.
+  return register_series_internal(self, metric_name, label_suffix, max_slot,
+    normalized, err_msg_lru_eviction, max_series, prealloc_slot0 ~= false,
+    bypass_watermark == true, expected_metric)
 end
 
 -- Scans can yield before deletion. Check the handle inside each mutation

@@ -274,6 +274,10 @@ end
 
 -- Scratch buffer for collision-free Netstring worker cache keys ("3:foo5:hello").
 local cache_key_scratch = {}
+local short_lengths = {}
+for n = 0, 255 do
+  short_lengths[n] = n .. ":"
+end
 
 local function build_worker_cache_key(self, label_values)
   if label_values ~= nil and type(label_values) ~= "table" then
@@ -311,10 +315,9 @@ local function build_worker_cache_key(self, label_values)
         self.label_names[i], self.name)
     end
     local s = type(v) == "string" and v or tostring(v)
-    cache_key_scratch[k + 1] = #s
-    cache_key_scratch[k + 2] = ":"
-    cache_key_scratch[k + 3] = s
-    k = k + 3
+    cache_key_scratch[k + 1] = short_lengths[#s] or (#s .. ":")
+    cache_key_scratch[k + 2] = s
+    k = k + 2
   end
   return table_concat(cache_key_scratch, "", 1, k)
 end
@@ -565,7 +568,7 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
       end
     else
       now = ngx.now()
-      if now >= entry.check_at then
+      if self.typ == TYPE_GAUGE or now >= entry.check_at then
         local sval = self._dict:get(entry.skey)
         if sval == nil or string_byte(sval, 8) == 1 then
           self.lookup[ckey] = nil
@@ -831,59 +834,53 @@ local function flush_deferred_series(parent)
   end
 end
 
-local function resolve_live_gauge_entry(self, label_values)
+-- A non-expiring gauge checks its own S record on every cache hit. Conditional
+-- writes cannot recreate V after a concurrent delete. Only creation needs
+-- safe_add/safe_set followed by orphan cleanup.
+local function write_gauge(self, num, label_values, increment)
   local entry, err = resolve_series(self, label_values)
   if err then
     self._log_error(err)
     if not entry then
-      return nil
-    end
-  end
-  local sval = self._dict:get(entry.skey)
-  if sval == nil or (not (self.exptime and self.exptime > 0)
-      and not entry.is_overflow and string_byte(sval, 8) == 1) then
-    self.lookup = {}
-    self.lookup_cold = {}
-    self.lookup_size = 0
-    entry, err = resolve_series(self, label_values)
-    if err then
-      self._log_error(err)
-      if not entry then
-        return nil
-      end
-    end
-  end
-  return entry
-end
-
-local function inc_gauge(self, value, label_values)
-  local num
-  if value == nil then
-    num = 1
-  else
-    num = tonumber(value)
-    if not num or num ~= num then
-      self._log_error_kv(self.name, value, "Invalid numeric value")
       return
     end
   end
-
-  local entry = resolve_live_gauge_entry(self, label_values)
-  if not entry then
-    return
-  end
-
   local dict = self._dict
-  local _, ierr, forcible = resty_counter_lib.safe_incr_slot(
-    dict, entry.vkey0, num, dict.safe_add ~= nil)
-  if dict:get(entry.skey) == nil then
-    dict:delete(entry.vkey0)
-  elseif ierr or forcible then
-    if (forcible or ierr == "no memory") and self._store.on_full_callback then
+  local write = increment and dict.incr or dict.replace
+  local _, werr, forced
+  if write then
+    _, werr, forced = write(dict, entry.vkey0, num)
+    if not werr and not forced then
+      return
+    end
+  end
+  if not write or werr == "not found" then
+    if increment then
+      _, werr, forced = resty_counter_lib.safe_incr_slot(dict, entry.vkey0, num, dict.safe_add ~= nil)
+    else
+      local set = dict.safe_set or dict.set
+      _, werr, forced = set(dict, entry.vkey0, num)
+    end
+    if dict:get(entry.skey) == nil then
+      dict:delete(entry.vkey0)
+      return
+    end
+  end
+  if forced or werr then
+    if (forced or werr == "no memory") and self._store.on_full_callback then
       pcall(self._store.on_full_callback, ERR_MSG_LRU_EVICTION)
     end
-    self._log_error_kv(self.name, num, ierr or ERR_MSG_LRU_EVICTION)
+    self._log_error_kv(self.name, num, werr or ERR_MSG_LRU_EVICTION)
   end
+end
+
+local function inc_gauge(self, value, label_values)
+  local num = value == nil and 1 or tonumber(value)
+  if not num or num ~= num then
+    self._log_error_kv(self.name, value, "Invalid numeric value")
+    return
+  end
+  return write_gauge(self, num, label_values, true)
 end
 
 local function set_gauge(self, value, label_values)
@@ -896,40 +893,10 @@ local function set_gauge(self, value, label_values)
     self._log_error_kv(self.name, value, "Invalid numeric value")
     return
   end
-
-  local entry = resolve_live_gauge_entry(self, label_values)
-  if not entry then
-    return
-  end
-
-  local set_fn = self._dict.safe_set or self._dict.set
-  local _, serr, forcible = set_fn(self._dict, entry.vkey0, num)
-  if self._dict:get(entry.skey) == nil then
-    self._dict:delete(entry.vkey0)
-  elseif serr or forcible then
-    if (forcible or serr == "no memory") and self._store.on_full_callback then
-      pcall(self._store.on_full_callback, ERR_MSG_LRU_EVICTION)
-    end
-    self._log_error_kv(self.name, num, serr or ERR_MSG_LRU_EVICTION)
-  end
+  return write_gauge(self, num, label_values, false)
 end
 
-local function inc_counter(self, value, label_values)
-  local num
-  if value == nil then
-    num = 1
-  else
-    num = to_finite_number(value)
-    if not num then
-      self._log_error_kv(self.name, value, "Invalid numeric value")
-      return
-    end
-    if num < 0 then
-      self._log_error_kv(self.name, num, "Value should not be negative")
-      return
-    end
-  end
-
+local function record_delta(self, num, label_values, slot)
   local c = self._counter
   if not c then
     c = self.parent._counter
@@ -953,60 +920,7 @@ local function inc_counter(self, value, label_values)
   local entry, err, ckey, label_suffix = resolve_series(self, label_values)
   if err then
     if not entry and ckey and can_defer_on_lock_timeout(err) then
-      if defer_series_slots(self, ckey, label_suffix, num) then
-        return
-      end
-    end
-    self._log_error(err)
-    if not entry then
-      return
-    end
-  end
-
-  if not entry.is_overflow and self.exptime and self.exptime > 0 then
-    c:touch_lease(entry.sid, self.exptime, entry.sid_bytes)
-  end
-  c:incr_slot(entry.sid, 0, num, entry.sid_bytes)
-end
-
--- Single-bucket histogram observation: O(log B) binary search + 2 integer-keyed
--- slot increments (_sum and 1 discrete bucket).
-local function observe_histogram(self, value, label_values)
-  if value == nil then
-    self._log_error("No value passed for " .. self.name)
-    return
-  end
-  local num = to_finite_number(value)
-  if not num then
-    self._log_error_kv(self.name, value, "Invalid numeric value")
-    return
-  end
-
-  local c = self._counter
-  if not c then
-    c = self.parent._counter
-    if not c then
-      self._log_error(ERR_MSG_COUNTER_NOT_INITIALIZED)
-      return
-    end
-    self._counter = c
-  end
-
-  local buckets = self.buckets
-  local lo, hi = 1, self.bucket_count
-  while lo <= hi do
-    local mid = math_floor((lo + hi) * 0.5)
-    if num <= buckets[mid] then
-      hi = mid - 1
-    else
-      lo = mid + 1
-    end
-  end
-
-  local entry, err, ckey, label_suffix = resolve_series(self, label_values)
-  if err then
-    if not entry and ckey and can_defer_on_lock_timeout(err) then
-      if defer_series_slots(self, ckey, label_suffix, num, lo, 1) then
+      if defer_series_slots(self, ckey, label_suffix, num, slot, 1) then
         return
       end
     end
@@ -1023,7 +937,55 @@ local function observe_histogram(self, value, label_values)
   local sid = entry.sid
   local sid_bytes = entry.sid_bytes
   c:incr_slot(sid, 0, num, sid_bytes)
-  c:incr_slot(sid, lo, 1, sid_bytes)
+  if slot then
+    c:incr_slot(sid, slot, 1, sid_bytes)
+  end
+end
+
+local function inc_counter(self, value, label_values)
+  local num
+  if value == nil then
+    num = 1
+  else
+    num = to_finite_number(value)
+    if not num then
+      self._log_error_kv(self.name, value, "Invalid numeric value")
+      return
+    end
+    if num < 0 then
+      self._log_error_kv(self.name, num, "Value should not be negative")
+      return
+    end
+  end
+
+  return record_delta(self, num, label_values)
+end
+
+-- Single-bucket histogram observation: O(log B) binary search + 2 integer-keyed
+-- slot increments (_sum and 1 discrete bucket).
+local function observe_histogram(self, value, label_values)
+  if value == nil then
+    self._log_error("No value passed for " .. self.name)
+    return
+  end
+  local num = to_finite_number(value)
+  if not num then
+    self._log_error_kv(self.name, value, "Invalid numeric value")
+    return
+  end
+
+  local buckets = self.buckets
+  local lo, hi = 1, self.bucket_count
+  while lo <= hi do
+    local mid = math_floor((lo + hi) * 0.5)
+    if num <= buckets[mid] then
+      hi = mid - 1
+    else
+      lo = mid + 1
+    end
+  end
+
+  return record_delta(self, num, label_values, lo)
 end
 
 local function sync_before_delete(self)

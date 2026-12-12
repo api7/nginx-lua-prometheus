@@ -37,6 +37,13 @@ function SimpleDict:set(k, v, exptime)
   return true, nil, forcible
 end
 
+function SimpleDict:replace(k, v, exptime)
+  if self:get(k) == nil then
+    return false, "not found", false
+  end
+  return self:set(k, v, exptime)
+end
+
 function SimpleDict:add(k, v, exptime)
   local forcible = is_forcible_kv(self, k, v)
   if self:get(k) ~= nil then
@@ -3786,7 +3793,12 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
       if k == gv then return nil, "no memory" end
       return SimpleDict.safe_set(self, k, ...)
     end
+    function d_def:replace(k, ...)
+      if k == gv then return false, "no memory", false end
+      return SimpleDict.replace(self, k, ...)
+    end
     g_def:set(8, {"slot"})
+    d_def.replace = nil
     d_def.safe_set = nil
     luaunit.assertEquals(def_full_cbs, before + 1)
     luaunit.assertEquals(d_def:get(gv), 4)
@@ -3953,6 +3965,55 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   ngx.logs = nil
 
   ngx.now = orig_now
+end
+
+function TestPrometheus:testCachedGaugeValueSlotRecreation()
+  local g = self.p:gauge("cached_gauge", "g", {"route"})
+  local d = self.dict
+  g:set(1, {"a"})
+  local key = g.lookup.a.vkey0
+  d:delete(key)
+  g:set(7, {"a"})
+  luaunit.assertEquals(d:get(key), 7)
+  d:delete(key)
+  g:inc(-3, {"a"})
+  luaunit.assertEquals(d:get(key), -3)
+  g:inc(9, {"a"})
+  luaunit.assertEquals(d:get(key), 6)
+  g:set(11, {"a"})
+  luaunit.assertEquals(d:get(key), 11)
+end
+
+function TestPrometheus:testCachedGaugeConditionalWriteRacesDelete()
+  local peer = require("prometheus").init("metrics")
+  local g = self.p:gauge("race_gauge", "g", {"route"})
+  local remote = peer:gauge("race_gauge", "g", {"route"})
+  local d = self.dict
+  for _, method in ipairs({"replace", "incr"}) do
+    g:set(1, {"a"})
+    local key = g.lookup.a.vkey0
+    local call = d[method]
+    local fired = false
+    d[method] = function(dict, k, ...)
+      if k == key and not fired then
+        fired = true
+        remote:del({"a"})
+        remote:set(42, {"a"})
+      end
+      return call(dict, k, ...)
+    end
+    if method == "replace" then
+      g:set(7, {"a"})
+    else
+      g:inc(7, {"a"})
+    end
+    d[method] = nil
+    luaunit.assertTrue(fired)
+    luaunit.assertNil(d:get(key))
+    luaunit.assertEquals(parse_samples(peer)['race_gauge{route="a"}'], 42)
+    g:inc(1, {"a"})
+    luaunit.assertEquals(parse_samples(peer)['race_gauge{route="a"}'], 43)
+  end
 end
 
 os.exit(luaunit.run())
