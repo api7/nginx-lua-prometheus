@@ -425,6 +425,7 @@ local function retry_metric_registration(metric)
   local synced, _, err = metric._store:put_metric_meta(
     metric.name, metric.typ, metric.help, metric.le_suffixes, false, pending)
   if synced then
+    metric._descriptor = pending.descriptor
     metric._meta_synced = true
     metric._pending_meta = nil
     ensure_overflow_entry(metric.parent, metric)
@@ -805,6 +806,13 @@ local function flush_deferred_series(parent)
     parent.key_index:error_names()
   end
   local phase = ngx.get_phase and ngx.get_phase() or nil
+  if phase == "timer" and not parent._flushing_deferred
+      and ngx.now() >= (parent._repair_at or 0) then
+    parent._repair_at = ngx.now() + 5
+    for _, m in pairs(parent.registry) do
+      parent.key_index:repair_descriptor(m)
+    end
+  end
   if parent._flushing_deferred then
     if parent._flush_owner == coroutine.running() or not (phase and can_yield_phases[phase]) then
       return
@@ -1203,6 +1211,7 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
     local pending = {}
     local synced, _, meta_err =
       self.key_index:put_metric_meta(name, typ, help, le_suffixes, false, pending)
+    metric._descriptor = synced and pending.descriptor or nil
     metric._meta_synced = (synced == true)
     if not synced then
       metric._pending_meta = pending
@@ -1357,7 +1366,7 @@ function Prometheus:init_worker(sync_interval)
   end
   local counter_instance, err = resty_counter_lib.new(
     self.dict_name, self.sync_interval, self.error_metric_name,
-    self.key_index.kp, self.dict.safe_add ~= nil)
+    self.key_index.kp, self.dict.safe_add ~= nil, self.key_index)
   if err then
     error(err, 2)
   end

@@ -284,6 +284,16 @@ local function sync(_, self)
   local dict = self.dict
   -- Keep shared control counters warm in the shdict LRU queue.
   local cp = st.ctl_prefix
+  if st.namespace_key and dict:get(st.namespace_key) ~= st.kp then
+    clear_tab(self.slot_increments)
+    clear_tab(self.increments)
+    clear_tab(self.leases)
+    if not st.retired then
+      st.retired = true
+      ngx.log(ngx.ERR, "metrics namespace lost; restart workers with a fresh shared dictionary")
+    end
+    return false
+  end
   dict:get(cp .. "schema_ver")
   dict:get(cp .. "v2_next_sid")
   dict:get(cp .. "v2_max_pos")
@@ -307,7 +317,7 @@ local function sync(_, self)
   return ok
 end
 
-function _M.new(shdict_name, sync_interval, error_metric_name, kp, safe_write)
+function _M.new(shdict_name, sync_interval, error_metric_name, kp, safe_write, store)
   local id = ngx.worker.id()
   local cur_dict = ngx_shared[shdict_name]
   if not cur_dict then
@@ -315,13 +325,14 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp, safe_write)
   end
 
   local st = state_by_dict[shdict_name]
-  if not st or st.dict ~= cur_dict then
+  if not st or st.dict ~= cur_dict or (kp and st.kp ~= kp) then
     local eff_kp = kp or "\255"
     st = {
       dict = cur_dict,
       kp = eff_kp,
       safe_write = (safe_write ~= false),
-      ctl_prefix = (eff_kp == "\255") and "__ngx_prom__"
+      namespace_key = store and store.namespace_key,
+      ctl_prefix = store and store.prefix or (eff_kp == "\255") and "__ngx_prom__"
         or (eff_kp == "\0\255" and "" or string_sub(eff_kp, 1, -2)),
       increments = {},
       slot_increments = {},

@@ -163,6 +163,12 @@ local function acquire_lock(self, timeout_sec, non_evicting)
       if forcible then
         ngx.log(ngx.ERR, "acquiring index lock in shdict caused lru eviction")
       end
+      -- A writer may have slept across a zone reset. Never mutate the new
+      -- directory using the old handle, even if the SID allocator restarted.
+      if dict:get(self.namespace_key) ~= self.kp then
+        dict:compare_expire(lock_key, token)
+        return nil, "retired metrics namespace", false
+      end
       self._lock_token = token
       return token, nil, forcible == true
     end
@@ -452,6 +458,9 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   local bcnt = le_suffixes and #le_suffixes or 0
   local buf = string_char(typ, has_help) .. encode_u16(#hstr) .. hstr
     .. SeriesStore.pack_bucket_layout(le_suffixes)
+  if pending then
+    pending.descriptor = buf
+  end
   if existing == buf then
     return true
   end
@@ -473,7 +482,20 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
       end
     end
   end
-  local set_fn = dict.safe_set or dict.set
+  -- Invalidate the old recovery proof before replacing M. An interrupted
+  -- publish may lose recovery capability, but cannot restore an old layout.
+  local function publish_meta()
+    local proof = self.kp .. "G" .. metric_name
+    dict:delete(proof)
+    local ok, err, forced = dict:safe_set(mkey, buf)
+    if ok then
+      local saved, save_err = dict:safe_set(proof, buf)
+      if not saved then
+        ngx.log(ngx.ERR, "cannot save metric descriptor proof for ", metric_name, ": ", save_err)
+      end
+    end
+    return ok, err, forced
+  end
   local locked, lerr, f_lock = acquire_lock(self, 2)
   if not locked then
     if not warm_only and lerr == "no memory" then
@@ -485,7 +507,7 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
       "Failed to acquire series index lock: " .. tostring(lerr)
   end
   if self.schema_pending then
-    local ok, err = initialize_schema_locked(self, locked)
+    local ok, err = initialize_schema_locked(self)
     if not ok then
       release_lock(self, locked)
       return false, nil, err
@@ -526,7 +548,7 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     end
   end
   if not wipe_old then
-    local wrote_meta, meta_err, meta_f = set_fn(dict, mkey, buf)
+    local wrote_meta, meta_err, meta_f = publish_meta()
     release_lock(self, locked)
     if not warm_only then
       log_ctl_write("metric metadata", wrote_meta, meta_err, meta_f)
@@ -582,12 +604,31 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
       or lerr2
     return false, cutoff_sid, err
   end
-  local wrote_meta, meta_err, meta_f = set_fn(dict, mkey, buf)
+  local wrote_meta, meta_err, meta_f = publish_meta()
   release_lock(self, locked2)
   log_ctl_write("metric metadata", wrote_meta, meta_err, meta_f)
   local forced2 = f_lock2 or meta_f
   report_meta_capacity(forced2, meta_err, wrote_meta == true and forced2)
   return wrote_meta == true, cutoff_sid, meta_err
+end
+
+-- Repair only a byte-for-byte match, including help, type and all bucket
+-- boundaries. This does not run the destructive declaration/cleanup path.
+function SeriesStore:repair_descriptor(metric)
+  local dict, name = self.dict, metric.name
+  local key, proof = self.kp .. "M" .. name, self.kp .. "G" .. name
+  if not metric._descriptor or dict:get(key) or dict:get(proof) ~= metric._descriptor then
+    return
+  end
+  local token = acquire_lock(self, 0)
+  if not token then return end
+  if not dict:get(key) and dict:get(proof) == metric._descriptor then
+    local ok, err = dict:safe_add(key, metric._descriptor)
+    if not ok and err ~= "exists" then
+      ngx.log(ngx.ERR, "cannot restore shared metric metadata for ", name, ": ", err)
+    end
+  end
+  release_lock(self, token)
 end
 
 function SeriesStore:get_metric_meta(metric_name)
@@ -640,8 +681,8 @@ end
 
 -- A contended startup retries this on its first locked allocation. Seed zero only
 -- when creating a namespace; an established namespace may have live worker buffers.
-function initialize_schema_locked(self, token)
-  local dict, prefix = self.dict, self.prefix
+function initialize_schema_locked(self)
+  local dict = self.dict
   if dict:get(self.schema_key) == 2 then
     return true
   end
@@ -657,25 +698,6 @@ function initialize_schema_locked(self, token)
     end
   end
   if not is_v2 then
-    local has_v1 = dict:get(prefix .. "key_count") or dict:get(prefix .. "generation")
-      or dict:get(prefix .. "delete_count") or dict:get(prefix .. "key_1")
-    if has_v1 and dict.flush_all then
-      dict:flush_all()
-      local held, err, forced = dict:add(self.lock_key, token, 5)
-      if not held then
-        self._lock_token = nil
-        if err ~= "exists" then
-          ngx.log(ngx.ERR, "failed to re-assert v2 schema lock: ", tostring(err))
-        end
-        return nil, err
-      end
-      if forced then
-        ngx.log(ngx.ERR, "re-asserting v2 schema lock in shdict caused lru eviction")
-      end
-      if dict.flush_expired then
-        dict:flush_expired()
-      end
-    end
     local ok, err = dict:safe_set(self.next_sid_key, 0)
     if not ok then
       log_ctl_write("next_sid", ok, err)
@@ -707,11 +729,28 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
   end
   self.dict = shared_dict
   self.prefix = prefix
-  -- Keep 1-byte "\255" prefix for the standard "__ngx_prom__" namespace so
-  -- value slot keys stay 9 bytes (128B slab), while isolating custom prefixes.
-  self.kp = (prefix == "__ngx_prom__") and "\255"
-    or (prefix == "" and "\0\255" or (prefix .. "\255"))
   self.schema_key = prefix .. "schema_ver"
+  self.namespace_key = prefix .. "v2_namespace"
+  self.kp = shared_dict:get(self.namespace_key)
+  if not self.kp then
+    if shared_dict:get(prefix .. "key_count") or shared_dict:get(prefix .. "generation")
+        or shared_dict:get(prefix .. "delete_count") or shared_dict:get(prefix .. "key_1") then
+      error("v1 metrics detected; use a fresh shared dictionary for v2", 2)
+    end
+    -- Never infer a new namespace from a partially evicted directory.
+    if not shared_dict:get(self.schema_key) and not shared_dict:get(prefix .. "v2_next_sid") then
+      local nonce = assert(require("resty.random").bytes(12))
+      local base = prefix == "__ngx_prom__" and "\255" or prefix .. "\0\255"
+      local ok, err = shared_dict:safe_add(self.namespace_key, base .. nonce)
+      if not ok and err ~= "exists" then
+        error("cannot initialize metrics namespace: " .. tostring(err), 2)
+      end
+    end
+    self.kp = shared_dict:get(self.namespace_key)
+    if not self.kp then
+      error("missing metrics namespace; use a fresh shared dictionary", 2)
+    end
+  end
   self.lock_key = prefix .. "v2_idx_lock"
   self.next_sid_key = prefix .. "v2_next_sid"
   self.sid_checkpoint_key = prefix .. "v2_sid_checkpoint"
@@ -753,7 +792,7 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
   if shared_dict:get(self.schema_key) ~= 2 then
     local locked, lerr = acquire_lock(self, 2)
     if locked then
-      initialize_schema_locked(self, locked)
+      initialize_schema_locked(self)
       release_lock(self, locked)
     elseif shared_dict:get(self.schema_key) ~= 2 then
       ngx.log(ngx.ERR, "failed to acquire lock for v2 schema init: ", tostring(lerr))
@@ -921,7 +960,7 @@ end
 local function alloc_monotonic_sid_locked(self)
   local dict = self.dict
   if self.schema_pending then
-    local ok, err = initialize_schema_locked(self, self._lock_token)
+    local ok, err = initialize_schema_locked(self)
     if not ok then
       return nil, err
     end
@@ -2168,7 +2207,7 @@ function SeriesStore:error_names()
       if not names:find("\n" .. own .. "\n", 1, true) then
         local updated = names .. own .. "\n"
         if self.schema_pending then
-          self.schema_pending = not initialize_schema_locked(self, token)
+          self.schema_pending = not initialize_schema_locked(self)
         end
         local ok = not self.schema_pending and self.dict:safe_set(next_key, updated)
         self.error_name_pending = not ok

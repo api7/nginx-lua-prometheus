@@ -3,6 +3,12 @@ luaunit = require("luaunit")
 rex_pcre2 = require("rex_pcre2")
 package.loaded["resty.core.shdict"] = {has_atomic_ownership = true}
 
+local namespace_seq = 0
+package.loaded["resty.random"] = {bytes = function(n)
+  namespace_seq = namespace_seq + 1
+  return string.format("%0" .. n .. "d", namespace_seq)
+end}
+
 -- Simple implementation of a nginx shared dictionary
 local SimpleDict = {}
 SimpleDict.__index = SimpleDict
@@ -582,7 +588,7 @@ function TestPrometheus:testDirectoryOOMLogsOverflowWithoutDoubleCounting()
   local c = p:counter("admission_failure", nil, {"k"})
   local set = self.dict.safe_set
   self.dict.safe_set = function(d, k, ...)
-    if k == '\255Dadmission_failure\0{k="lost"}' then
+    if k == p.key_index.kp .. 'Dadmission_failure\0{k="lost"}' then
       return nil, "no memory", false
     end
     return set(d, k, ...)
@@ -1909,12 +1915,9 @@ function TestPrometheus.testV1ToV2HotReloadMigration()
   d:set("legacy_v1_metric", 99)
   ngx.shared.mig_metrics = d
 
-  local p = require("prometheus").init("mig_metrics")
-  luaunit.assertEquals(d:get("__ngx_prom__schema_ver"), 2)
-  luaunit.assertNil(d:get("legacy_v1_metric"))
-  local c = p:counter("v2_after_mig", "After migration")
-  c:inc(5)
-  luaunit.assertEquals(parse_samples(p)["v2_after_mig"], 5)
+  luaunit.assertErrorMsgContains("v1 metrics", require("prometheus").init, "mig_metrics")
+  luaunit.assertNil(d:get("__ngx_prom__schema_ver"))
+  luaunit.assertEquals(d:get("legacy_v1_metric"), 99)
   ngx.shared.mig_metrics = nil
 end
 
@@ -1971,7 +1974,7 @@ function TestPrometheus:testHistogramUsesCommittedLayoutDuringReload()
   peer.key_index.remove_metric = function(store, ...)
     local err = remove(store, ...)
     old:observe(5, {"during"})
-    luaunit.assertNotNil(self.dict:get('\255Dreload_h\0{k="during"}'))
+    luaunit.assertNotNil(self.dict:get(peer.key_index.kp .. 'Dreload_h\0{k="during"}'))
     self.dict:delete(store.next_sid_key)
     return err
   end
@@ -2056,7 +2059,7 @@ function TestPrometheus:testRetiredMetricTypesCannotWriteReplacement()
   end
   luaunit.assertNil(rows['counter_to_gauge{k="late"}'])
   luaunit.assertNil(rows['hist_to_gauge{k="late"}'])
-  luaunit.assertNil(self.dict:get('\255Dgauge_to_hist\0{k="late"}'))
+  luaunit.assertNil(self.dict:get(self.p.key_index.kp .. 'Dgauge_to_hist\0{k="late"}'))
 end
 
 function TestPrometheus:testPendingRegistrationCannotReplaceLaterDeclaration()
@@ -2366,7 +2369,7 @@ function TestPrometheus:testExtremeBucketsReloadShapeAndDirectoryDedupe()
   local dc = self.p:counter("dedup_c", "Dedup", {"k"})
   dc:inc(10, {"hot"})
   self.p._counter:sync()
-  self.dict:delete("\255Ddedup_c\0{k=\"hot\"}")
+  self.dict:delete(self.p.key_index.kp .. "Ddedup_c\0{k=\"hot\"}")
   dc.lookup = {}
   dc.lookup_cold = {}
   dc.lookup_size = 0
@@ -2403,7 +2406,7 @@ function TestPrometheus:testCrossWorkerRevivalIsolationOverflowUTF8AndLockTimeou
   local w2 = require("prometheus").init("metrics", {sync_interval = 2})
   local w2_st = {
     dict = self.dict,
-    kp = "\255",
+    kp = w2.key_index.kp,
     ctl_prefix = "__ngx_prom__",
     increments = {},
     slot_increments = {},
@@ -2718,11 +2721,11 @@ function TestPrometheus:testOnDemandExpiryReclaimFreeStackAndLabelTypeGuard()
   pc:inc(10, {"p1"})
   p._counter:sync()
   for k in pairs(d.dict) do
-    if type(k) == "string" and k:sub(1, 2) == "\255S" then
+    if type(k) == "string" and k:sub(1, #p.key_index.kp + 1) == p.key_index.kp .. "S" then
       d:delete(k)
     end
   end
-  d:delete("\255Dperm_heal_c\0{k=\"p1\"}")
+  d:delete(p.key_index.kp .. "Dperm_heal_c\0{k=\"p1\"}")
   t = 2010
   pc:inc(5, {"p1"})
   p._counter:sync()
@@ -2803,7 +2806,7 @@ function TestPrometheus.testExptimeTransitionsRevivalOOMAndInitOptionValidation(
   local w_old = require("prometheus").init("ttl_tx_metrics")
   local w_old_st = {
     dict = d,
-    kp = "\255",
+    kp = w_old.key_index.kp,
     safe_write = true,
     ctl_prefix = "__ngx_prom__",
     increments = {},
@@ -3458,23 +3461,23 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   luaunit.assertFalse(hs2._meta_synced)
 
   -- In log_by_lua, hs2:observe defers without writing into old {1} slots or running remove_metric
-  local old_shape_sid = ds:get('\255Dshape_h\0{k="v"}')
+  local old_shape_sid = ds:get(ps1.key_index.kp .. 'Dshape_h\0{k="v"}')
   luaunit.assertNotNil(old_shape_sid)
   local old_shape_sb = require("prometheus_resty_counter").encode_u48(old_shape_sid)
   ngx.get_phase = function() return "log" end
   hs2:observe(5, {"v"})
   ngx.get_phase = orig_shape_phase
   luaunit.assertEquals(ps2.key_index:get_metric_meta("shape_h").le_suffixes[1], 'le="1"}')
-  luaunit.assertEquals(ds:get("\255V" .. old_shape_sb .. string.char(0)), 0.5)
-  luaunit.assertEquals(ds:get("\255V" .. old_shape_sb .. string.char(1)), 1)
-  luaunit.assertNil(ds:get("\255V" .. old_shape_sb .. string.char(2)))
+  luaunit.assertEquals(ds:get(ps1.key_index.kp .. "V" .. old_shape_sb .. string.char(0)), 0.5)
+  luaunit.assertEquals(ds:get(ps1.key_index.kp .. "V" .. old_shape_sb .. string.char(1)), 1)
+  luaunit.assertNil(ds:get(ps1.key_index.kp .. "V" .. old_shape_sb .. string.char(2)))
   luaunit.assertEquals(ps2._deferred_count, 1)
 
   -- Yieldable timer sync cleans pre-cutoff {1} series, publishes {10}, and flushes deferred 5
   ngx.get_phase = function() return "timer" end
   ps2._counter:sync()
   ngx.get_phase = orig_shape_phase
-  luaunit.assertNil(ds:get("\255S" .. old_shape_sb))
+  luaunit.assertNil(ds:get(ps1.key_index.kp .. "S" .. old_shape_sb))
   local meta_after = ps2.key_index:get_metric_meta("shape_h")
   luaunit.assertEquals(meta_after.le_suffixes[1], 'le="10"}')
   luaunit.assertTrue(hs2._meta_synced)
@@ -3484,18 +3487,15 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   luaunit.assertEquals(post_sync_samples['shape_h_sum{k="v"}'], 5)
   luaunit.assertEquals(post_sync_samples["nginx_metric_errors_total"], 0)
 
-  -- 4. Schema cleanup after flush_all() uses conditional add() and never overwrites peer lock
+  -- 4. A v1 zone is rejected before touching unrelated keys or another owner's lock.
   local dv1 = setmetatable({}, SimpleDict)
   dv1:set("__ngx_prom__key_count", 1)
-  local orig_flush_all = dv1.flush_all
-  dv1.flush_all = function(sd)
-    orig_flush_all(sd)
-    sd:set("__ngx_prom__v2_idx_lock", 777777, 5)
-  end
+  dv1:set("__ngx_prom__v2_idx_lock", 777777, 5)
+  dv1:set("unrelated", 42)
   ngx.shared.v1_race_dict = dv1
-  require("prometheus").init("v1_race_dict")
-  dv1.flush_all = orig_flush_all
+  luaunit.assertErrorMsgContains("v1 metrics", require("prometheus").init, "v1_race_dict")
   luaunit.assertEquals(dv1:get("__ngx_prom__v2_idx_lock"), 777777)
+  luaunit.assertEquals(dv1:get("unrelated"), 42)
 
   -- 5. get_max_pos() is read-only and never clobbers a newer shared v2_max_pos
   d:delete("__ngx_prom__v2_max_pos")
@@ -3529,7 +3529,7 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   local freed_any = false
   local orig_dc_del = dc.delete
   dc.delete = function(sd, k)
-    if type(k) == "string" and k:sub(1, 2) == "\255S" then
+    if type(k) == "string" and k:sub(1, #pc.key_index.kp + 1) == pc.key_index.kp .. "S" then
       freed_any = true
     end
     return orig_dc_del(sd, k)
@@ -3578,7 +3578,6 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
 
   -- 8. init_worker honors timeout_sec when ngx.update_time exists, while log stays <= 8 tries
   local di = setmetatable({}, SimpleDict)
-  di:set("__ngx_prom__key_count", 1)
   ngx.shared.init_wait_dict = di
   local orig_phase = ngx.get_phase
   ngx.update_time = function() end
@@ -3649,8 +3648,8 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   local saw_uncommitted_dkey = false
   local orig_dp_safe_set = dp.safe_set
   dp.safe_set = function(sd, k, v, exp)
-    if type(k) == "string" and k:sub(1, 2) == "\255P" then
-      if sd:get('\255Dpub_c\0{k="a"}') ~= nil then
+    if type(k) == "string" and k:sub(1, #pp.key_index.kp + 1) == pp.key_index.kp .. "P" then
+      if sd:get(pp.key_index.kp .. 'Dpub_c\0{k="a"}') ~= nil then
         saw_uncommitted_dkey = true
       end
       return nil, "no memory", false
@@ -3660,7 +3659,7 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   cp:inc(1, {"a"})
   dp.safe_set = orig_dp_safe_set
   luaunit.assertFalse(saw_uncommitted_dkey)
-  luaunit.assertNil(dp:get('\255Dpub_c\0{k="a"}'))
+  luaunit.assertNil(dp:get(pp.key_index.kp .. 'Dpub_c\0{k="a"}'))
   ngx.logs = nil
 
   cp:inc(1, {"rev_ev"})
@@ -3704,16 +3703,16 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   luaunit.assertStrContains(pp.key_index:add(123), "Invalid key type")
   luaunit.assertStrContains(pp.key_index:add({true}), "Invalid key type")
   luaunit.assertTrue((dp:get("__ngx_prom__v2_del_ver") or 0) >= 5000000)
-  local widen_sid = dp:get('\255Dwiden_h\0{k="a"}')
+  local widen_sid = dp:get(pp.key_index.kp .. 'Dwiden_h\0{k="a"}')
   luaunit.assertNotNil(widen_sid)
   local widen_sb = require("prometheus_resty_counter").encode_u48(widen_sid)
   local hw2 = pp:histogram("widen_h", "Widen", {"k"}, {1, 10})
   hw2:observe(5, {"a"})
   pp._counter:sync()
-  luaunit.assertEquals(dp:get("\255V" .. widen_sb .. string.char(2)), 1)
+  luaunit.assertEquals(dp:get(pp.key_index.kp .. "V" .. widen_sb .. string.char(2)), 1)
   hw2:reset()
   for slot = 0, 3 do
-    luaunit.assertNil(dp:get("\255V" .. widen_sb .. string.char(slot)))
+    luaunit.assertNil(dp:get(pp.key_index.kp .. "V" .. widen_sb .. string.char(slot)))
   end
 
   -- Histogram deferral + cached expiring series (near-expiry & post-expiry) lock timeout in log phase

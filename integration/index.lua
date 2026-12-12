@@ -1,6 +1,6 @@
 -- Integration assertions executed via `GET /test_index` (`integration/nginx.conf`).
 -- Relies on worker-global instances (`index_writer`, `index_reader`,
--- `index_overflow`, `tiny_64k_prom`, `wm_zero_64k_prom`, `mig_v1_prom`,
+-- `index_overflow`, `tiny_64k_prom`, `wm_zero_64k_prom`,
 -- `xw_revive_prom`, `xw_del_prom`) initialized in `init_worker_by_lua_block`
 -- in `integration/nginx.conf`.
 local KeyIndex = require("prometheus_keys")
@@ -47,9 +47,9 @@ assert(not writer:add("target", "eviction", 60))
 assert(not writer:add("tail", "eviction"))
 reader = new("boundary_")
 local injected = false
-local target_sid = d:get("boundary_\255Dtarget\0")
+local target_sid = d:get(writer.kp .. "Dtarget\0")
 assert(target_sid ~= nil, "missing boundary target sid")
-local target_lkey = "boundary_\255L" .. require("prometheus_resty_counter").encode_u48(target_sid)
+local target_lkey = writer.kp .. "L" .. require("prometheus_resty_counter").encode_u48(target_sid)
 writer.dict = with_dict_hook({get = function(_, key)
   local value = d:get(key)
   if not injected and key == target_lkey then
@@ -182,18 +182,9 @@ if tiny_64k_prom then
          "histogram flood evicted core cold bucket on 64k dict")
 end
 
--- Defensive flush_all() cleanup when initialized on a reused v1 flat shared_dict.
-if mig_v1_prom then
-  assert(ngx.shared.mig_v1_metrics:get("legacy_v1") == nil,
-         "v1 legacy key survived hot-reload migration")
-  assert(ngx.shared.mig_v1_metrics:get("__ngx_prom__schema_ver") == 2,
-         "v2 schema_ver was not stamped during migration")
-  local mc = mig_v1_prom:counter("post_mig", "Post migration")
-  mc:inc(4)
-  mig_v1_prom._counter:sync()
-  assert(table.concat(mig_v1_prom:metric_data()):find("post_mig 4\n", 1, true),
-         "post-migration v2 counter failed")
-end
+-- Migration must not destroy other data in a shared zone.
+assert(ngx.shared.mig_v1_metrics:get("legacy_v1") == 77)
+assert(not ngx.shared.mig_v1_metrics:get("__ngx_prom__schema_ver"))
 
 -- Reader and writer can register different metric families in the same dict.
 local owned = p:gauge("writer_only", "Writer-only metric", {"instance_id"})
