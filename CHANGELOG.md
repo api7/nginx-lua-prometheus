@@ -13,12 +13,17 @@ of changes.
   - The series index now requires atomic `ngx.shared.DICT:compare_expire`
     (OpenResty 1.31.9.1 or an equivalent build). An expired lock owner can no
     longer release a successor's lock.
-  - **No in-place v1 -> v2 hot reload**: Upgrade via fresh process/container
-    restarts without reusing a populated 1.x `lua_shared_dict`. If v2 is
-    initialized on a reused dictionary containing v1 index keys, it invokes
-    `flush_all()`, expiring all entries in that shared dictionary (including any
-    unrelated non-Prometheus application data) and resetting existing metrics;
-    use a dedicated `lua_shared_dict` if other entries must be preserved.
+  - Start v2 with a fresh shared dictionary. Initialization rejects detected
+    v1 or unnamespaced development indexes without flushing application data.
+    Each directory has a random identifier from `resty.random`. Timer sync
+    can restore an evicted metric descriptor from a verified recovery copy.
+  - Coalesce pending observations, retry lock timeouts in batches and honor
+    cross-worker deletes and resets. Configure the per-client queue with
+    `deferred_max_entries` and `deferred_max_bytes`. Inspect pending work
+    and per-metric lookup counters with `stats()`.
+  - Reuse short label length prefixes and streamline gauge writes. Gauge
+    set and increment return `true` on success and `nil, err` on failure.
+    Use `lookup_max_size_per_metric` for specific high-cardinality metrics.
   - Histogram exposition now emits complete `0`-count leading `le` buckets per
     the Prometheus text format specification, keeping buckets monotonically
     non-decreasing under prefix sums. For high-latency or sparse histograms,

@@ -3,8 +3,7 @@
 set -x -e -u -o pipefail
 
 base_dir="$(cd "$(dirname "$0")"; pwd -P)"
-openresty_version=1.31.9.1
-image="openresty/openresty:${openresty_version}-2-bookworm@sha256:4e9c3324d331ce8ddb5359c7573db3415cbc539cfc65017b11ebcf1547483824"
+source "${base_dir}/image.sh"
 
 cd "${base_dir}"
 
@@ -20,3 +19,6 @@ trap cleanup EXIT
 version=$(docker exec "${container}" openresty -v 2>&1)
 [[ "${version}" == "nginx version: openresty/${openresty_version}" ]]
 go run test.go
+cleanup
+trap - EXIT
+./cold.sh

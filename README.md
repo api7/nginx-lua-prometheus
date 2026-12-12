@@ -12,7 +12,9 @@ Version 2.x requires [OpenResty 1.31.9.1](https://openresty.org/en/changelog-103
 or later, or an Nginx build whose Lua module and `lua-resty-core` provide
 atomic `ngx.shared.DICT:compare_expire`. The series index uses this operation
 to release only the acquiring worker's lock. Initialization fails if the
-runtime lacks this capability.
+runtime lacks this capability. The library also uses `resty.random` from
+`lua-resty-string` (bundled with OpenResty) to identify each shared directory
+and its pending-write history.
 
 The library file - `prometheus.lua` - needs to be available in `LUA_PATH`. If
 this is the only Lua library you use, you can just point `lua_package_path` to
@@ -110,7 +112,17 @@ section of nginx configuration.
     to 4096 (up to 8192 cached series across both generations per metric per
     worker). A lookup reads the shared deletion version to invalidate stale
     entries. A hit in the `cold` generation promotes the entry to `hot` in the
-    worker's local cache.
+    worker's local cache. Set this to 0 to disable the lookup cache.
+  * `lookup_max_size_per_metric` (table): override the generation size for
+    selected unprefixed metric names. For example, `{http_latency = 15000}`
+    can fit three latency types for 5000 routes in one generation. Larger
+    caches consume more Lua memory on every worker.
+  * `deferred_max_entries` and `deferred_max_bytes` (non-negative integers)
+    bound pending counter and histogram registrations per client on each
+    worker. Defaults are 32768 entries and 32 MiB. Zero disables queuing.
+    The byte budget charges both encoded keys, 128 bytes of overhead and
+    16 bytes for each possible slot. Actual Lua heap usage varies. These
+    limits are independent of the lookup cache and active series cap.
   * `watermark_free_ratio` (number): fraction of `lua_shared_dict` capacity
     reserved as an admission threshold before rejecting brand-new series
     registrations (`0` disables the watermark check). Defaults to `0.05` (5%,
@@ -127,15 +139,13 @@ section of nginx configuration.
     or reserved headroom is consumed by lazy bucket / `__overflow__` writes),
     eviction-capable operations such as lock `dict:add` or `dict:incr` can still
     trigger LRU evictions, which are logged as `ERR` and reported after they occur.
-    If eviction removes a metric family's shared descriptor, an uncached write
-    reports `Missing shared metric metadata`. Cached writes can still reach
-    their original series. A collector that registered the family omits it
-    until recovery. A peer can still expose scalar values without a type,
-    as it does for raw key-index entries. Free capacity or increase the shared
-    dictionary size, then reload NGINX so the current configuration registers
-    the metric again. Ensure workers using older configurations have finished
-    registering metrics. Registration discards that family's previous samples
-    because their type or bucket boundaries can no longer be verified.
+    If a family loses its shared descriptor, a worker with a byte-identical
+    registration and surviving recovery copy can restore it under the index
+    lock during timer sync (checked at most once every five seconds). This
+    preserves existing samples. Uncached writes can fail until recovery.
+    If the recovery copy is missing too, free space or enlarge the dictionary
+    and register again from the current configuration after old workers stop.
+    An explicit registration without a live descriptor can discard old samples.
     If registration is deferred, its retry preserves any different descriptor
     another worker has published in the meantime.
     If a worker runs out of space allocating a histogram bucket during sync,
@@ -183,6 +193,28 @@ init_worker_by_lua_block {
   prometheus = require("prometheus").init("prometheus_metrics", {sync_interval=3})
 }
 ```
+
+### Pending writes and stats()
+
+In non-yielding request phases, counters and histograms coalesce updates
+when a new series cannot acquire the index lock. A sync reuses published
+permanent series and registers the remainder in batches of up to 32. A lock
+timeout stops that pass and leaves unapplied entries for the next sync.
+Pending writes are local to the worker and disappear if it exits.
+
+A shared ring tracks the last 256 invalidations after queuing begins. A
+matching delete, reset, incompatible declaration or elapsed TTL cancels old
+updates. A missing link or overrun discards unverified updates, including
+potentially unrelated ones. Queue overflow also drops updates. Both failures
+increment the error metric. Delay-sensitive deployments should monitor
+`prometheus:stats()` and ensure their sync interval is short enough.
+
+* `pending` reports worker-local `entries`, estimated `bytes`, failed batch
+  `retries`, `dropped` entries or rejected submissions, `dropped_observations`
+  and `history_lost`. Intentional cancellations do not count as drops.
+* `lookup[name]` reports local cache `hits`, `misses` and generation
+  `rotations`. Hits count keys found before checking any lease.
+* Directory counters such as `active_series` and `free_bytes` are shared.
 
 ### prometheus:counter()
 
@@ -412,6 +444,11 @@ Increments or decrements a previously registered gauge. This is usually called
 when you want to observe the real-time value of a metric that can both be
 increased and decreased.
 
+Both `gauge:inc()` and `gauge:set()` return `true` on success or `nil, err`
+on failure. Gauge writes remain synchronous. For paired updates, record
+success and retain the same labels before scheduling a matching decrement.
+Negative values are valid.
+
 * `value` is a value that should be added to the gauge. It could be a negative
 value when you need to decrease the value of the gauge. Defaults to 1.
 * `label_values` is an array of label values.
@@ -543,12 +580,11 @@ In-place hot reload (`nginx -s reload` or binary hot-swap reusing an active
 process or container restarts without reusing a populated 1.x shared
 dictionary.
 
-If 2.x is initialized on a reused `lua_shared_dict` that still contains 1.x
-index keys, initialization invokes `flush_all()` as a defensive cleanup. This
-expires **all** entries in that shared dictionary (including any unrelated
-non-Prometheus application keys) and resets existing metrics. Always use a
-dedicated `lua_shared_dict` for Prometheus metrics when other entries must be
-retained.
+Initialization rejects detected 1.x indexes and earlier unnamespaced
+2.x development dictionaries. It leaves existing keys intact. Use a dedicated
+empty zone and restart all workers. A random directory identifier separates
+series and samples across rebuilds. A worker that loses its directory stops
+flushing its buffered values. Do not call `flush_all()` on a live zone.
 
 ## Known issues
 

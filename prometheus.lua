@@ -8,7 +8,7 @@
 --   3. Eliminating cross-worker KeyIndex:sync() scans and full-key LuaJIT heap
 --      mirroring via a bounded two-generation (hot/cold) worker lookup cache.
 --   4. Replacing per-request TTL renewals across 19 keys with a single coalesced
---      per-series lease key ("\255L<sid>").
+--      per-series lease key ("<kp>L<sid>").
 --   5. Eliminating O(N log N) table.sort() and per-line PCRE regexes at scrape.
 --   6. Guarding shared-dict free space via a watermark admission threshold
 --      (`on_full = "drop_new"` by default, or `"overflow"`) to avoid evicting
@@ -389,7 +389,9 @@ end
 local ERR_LOCK_TIMEOUT = "Failed to acquire series index lock: lock timeout"
 
 local function cache_put_hot(self, ckey, entry)
+  if self.lookup_max_size == 0 then return end
   if self.lookup_size >= self.lookup_max_size then
+    self.lookup_rotations = self.lookup_rotations + 1
     self.lookup_cold = self.lookup
     self.lookup = {}
     self.lookup_size = 0
@@ -433,9 +435,11 @@ local function retry_metric_registration(metric)
   return synced, err
 end
 
--- Resolves (metric, ckey, label_suffix or label_values) -> worker-cached series handle:
+-- Resolve the label values to a worker-cached series handle.
 --   entry = { sid, sid_bytes, vkey0, skey, check_at, lease_until, is_overflow }
-local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
+local function resolve_series(self, label_values)
+  local ckey, key_err = build_worker_cache_key(self, label_values)
+  if key_err then return nil, key_err end
   local parent = self.parent
   local store = self._store
   local dver = self._dict:get(store.del_ver_key) or 0
@@ -465,6 +469,11 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
     end
   end
 
+  if entry then
+    self.lookup_hits = self.lookup_hits + 1
+  else
+    self.lookup_misses = self.lookup_misses + 1
+  end
   local now
   local cached_warn_err
   if entry then
@@ -477,8 +486,7 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
       end
       self.lookup[ckey] = nil
       self.lookup_cold[ckey] = nil
-      local lsuf = pre_label_suffix
-        or format_label_suffix(self.label_names, label_values)
+      local lsuf = format_label_suffix(self.label_names, label_values)
       return nil, ov_err, ckey, lsuf
     elseif self.exptime and self.exptime > 0 then
       now = ngx.now()
@@ -529,8 +537,7 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
                   or (cap_err and ERR_MSG_LRU_EVICTION
                   or (lerr or ERR_MSG_LRU_EVICTION))
                 if can_defer_on_lock_timeout(err_out) then
-                  local lsuf = pre_label_suffix
-                    or format_label_suffix(self.label_names, label_values)
+                  local lsuf = format_label_suffix(self.label_names, label_values)
                   return nil, err_out, ckey, lsuf
                 end
                 return nil, err_out
@@ -585,7 +592,11 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
     end
   end
 
-  local label_suffix = pre_label_suffix or format_label_suffix(self.label_names, label_values)
+  if parent._deferred_count > 0 and self.typ ~= TYPE_GAUGE and is_non_yield_request_phase() then
+    local item = parent._deferred[self.name .. "\0" .. ckey]
+    if item then return nil, ERR_LOCK_TIMEOUT, ckey, item.label_suffix end
+  end
+  local label_suffix = format_label_suffix(self.label_names, label_values)
   if not self.is_error_metric and self._meta_synced == false then
     if not self._pending_meta.retired and self.typ ~= TYPE_GAUGE
         and can_defer_on_lock_timeout(ERR_LOCK_TIMEOUT) then
@@ -662,64 +673,59 @@ local function resolve_series_by_key(self, ckey, pre_label_suffix, label_values)
   return entry, nil
 end
 
-local function resolve_series(self, label_values)
-  local ckey, err = build_worker_cache_key(self, label_values)
+local function remove_pending(parent, item)
+  parent._deferred[item.key] = nil
+  parent._deferred_count = parent._deferred_count - 1
+  parent._deferred_bytes = parent._deferred_bytes - item.bytes
+end
+
+local function pending_error(parent, reason, item)
+  parent._deferred_dropped = parent._deferred_dropped + 1
+  parent._observations_dropped = parent._observations_dropped + (item and item.observations or 1)
+  parent:log_limited(item and "replay" or "admission", reason)
+end
+
+local function pending_live(parent, item)
+  if item.expire_at and ngx.now() >= item.expire_at then return false end
+  local live, err = parent.key_index:can_replay(item)
   if err then
-    return nil, err
+    parent._history_lost = parent._history_lost + 1
+    pending_error(parent, err, item)
   end
-  return resolve_series_by_key(self, ckey, nil, label_values)
+  return live
 end
 
-local function next_op_seq(parent)
-  local seq = (parent._op_seq or 0) + 1
-  parent._op_seq = seq
-  return seq
-end
-
-local function defer_series_slots(self, ckey, label_suffix, slot0_delta,
-                                  extra_slot, extra_delta)
+local function defer_series_slots(self, ckey, label_suffix, delta, slot)
   local parent = self.parent
-  local map = parent._deferred
-  if not map then
-    map = {}
-    parent._deferred = map
+  local key = self.name .. "\0" .. ckey
+  local item = parent._deferred[key]
+  if item and not pending_live(parent, item) then
+    remove_pending(parent, item)
+    item = nil
   end
-  local dkey = self.name .. "\0" .. ckey
-  local item = map[dkey]
   if not item then
-    if parent._deferred_count >= self.lookup_max_size then
-      return false
+    -- Charge for both strings and reserve all possible histogram slots.
+    local bytes = #key + #label_suffix + 128 + 16 * (self.max_slot + 1)
+    if parent._deferred_count >= parent.deferred_max_entries
+        or parent._deferred_bytes + bytes > parent.deferred_max_bytes then
+      return pending_error(parent, "Deferred series budget exhausted")
     end
-    local exp_at = 0
-    if self.exptime and self.exptime > 0 then
-      exp_at = ngx.now() + self.exptime
-    end
+    local revision = self._store:pending_revision()
+    if not revision then return pending_error(parent, "Missing pending series revision") end
     item = {
-      metric = self,
-      ckey = ckey,
-      label_suffix = label_suffix,
-      expire_at = exp_at,
-      seq = next_op_seq(parent),
-      slots = {},
+      metric = self, key = key, label_suffix = label_suffix, bytes = bytes,
+      revision = revision, declaring = self._pending_meta and self._pending_meta.descriptor,
+      slots = {}, observations = 0,
     }
-    map[dkey] = item
+    parent._deferred[key] = item
     parent._deferred_count = parent._deferred_count + 1
-  else
-    item.seq = next_op_seq(parent)
-    if self.exptime and self.exptime > 0 then
-      local now = ngx.now()
-      if now >= item.expire_at then
-        item.slots = {}
-      end
-      item.expire_at = now + self.exptime
-    end
+    parent._deferred_bytes = parent._deferred_bytes + bytes
   end
+  if self.exptime and self.exptime > 0 then item.expire_at = ngx.now() + self.exptime end
+  item.observations = item.observations + 1
   local slots = item.slots
-  slots[0] = (slots[0] or 0) + slot0_delta
-  if extra_slot then
-    slots[extra_slot] = (slots[extra_slot] or 0) + extra_delta
-  end
-  return true
+  slots[0] = (slots[0] or 0) + delta
+  if slot then slots[slot] = (slots[slot] or 0) + 1 end
 end
 
 local function sync_unsynced_meta(self)
@@ -743,57 +749,104 @@ local function sync_unsynced_meta(self)
   self._has_unsynced_meta = still_unsynced
 end
 
-local function is_deferred_item_live(parent, m, dkey, item)
-  if item.seq <= m._reset_seq then
-    return false
+local function bind_slots(c, item, sid, packed)
+  for slot, step in pairs(item.slots) do
+    c:incr_slot(sid, slot, step, packed)
   end
-  local del_map = parent._inflight_deleted
-  if del_map then
-    local del_seq = del_map[dkey]
-    if del_seq and item.seq <= del_seq then
-      return false
+end
+
+-- Return true only if the same item should stay queued for another sync.
+local function replay_item(parent, item, batch)
+  local m, c = item.metric, parent._counter
+  local store = parent.key_index
+  if not pending_live(parent, item) then return end
+  if not m._meta_synced then
+    if m._pending_meta.retired then pending_error(parent, m._pending_meta.retired, item) end
+    return
+  end
+  local overflow = item.label_suffix == m._overflow_suffix
+  local sid, packed, err
+  if not overflow then
+    sid, packed, err = store:get_or_create(m.name, item.label_suffix, m.max_slot,
+      m.exptime, ERR_MSG_LRU_EVICTION, m.max_series, true, false, m, batch)
+    overflow = not sid and m._overflow_suffix and is_capacity_error(err)
+  end
+  if overflow then
+    local reason = err
+    sid, packed, err = store:get_or_create(m.name, m._overflow_suffix, m.max_slot,
+      nil, ERR_MSG_LRU_EVICTION, m.max_series, false, true, m, batch)
+    if sid and reason then parent:record_overflow(m.name, reason) end
+  end
+  if not sid then
+    -- A validated recovery copy permits the next timer to repair M.
+    if err and string_find(err, "Missing shared metric metadata", 1, true)
+        and m._descriptor and parent.dict:get(store.kp .. "G" .. m.name) == m._descriptor then
+      return true
+    end
+    return pending_error(parent, err, item)
+  end
+  if err then parent:log_limited("replay", err) end
+  if not overflow and m.exptime and m.exptime > 0 then
+    c:touch_lease(sid, m.exptime, packed)
+  end
+  bind_slots(c, item, sid, packed)
+end
+
+-- Check identity, deadline, deletion history and layout after the last yield.
+-- Never delete by label on cancellation: a peer may already own a new SID.
+local function replay_batch(parent, items, first, last, batch)
+  local start = ngx.now()
+  for i = first, last do
+    if ngx.update_time and i > first and (i - first) % 8 == 0 then
+      ngx.update_time()
+      if ngx.now() - start >= 0.002 then return i end
+    end
+    local item = items[i]
+    if parent._deferred[item.key] == item and not replay_item(parent, item, batch) then
+      remove_pending(parent, item)
     end
   end
-  return true
+  return last + 1
 end
 
 local function flush_deferred_inner(parent)
   sync_unsynced_meta(parent)
-  -- Detach one bounded queue. New observations arriving while replay yields
-  -- belong to the next sync so they cannot keep this sync running forever.
-  if parent._deferred_count > 0 and parent._deferred then
-    local map = parent._deferred
-    parent._deferred = nil
-    parent._deferred_count = 0
-    local c = parent._counter
-    if not c then
-      return
-    end
-    for dkey, item in pairs(map) do
-      local m = item.metric
-      if is_deferred_item_live(parent, m, dkey, item)
-          and (item.expire_at <= 0 or ngx.now() < item.expire_at) then
-        local entry, err = resolve_series_by_key(m, item.ckey, item.label_suffix, nil)
-        if not is_deferred_item_live(parent, m, dkey, item) then
-          if entry and not entry.is_overflow then
-            m._store:remove_series(
-              m.name, item.label_suffix, ERR_MSG_LRU_EVICTION, true, m)
-            invalidate_parent_lookups(parent)
-          end
+  if parent._deferred_count == 0 or not parent._counter then return end
+  -- Snapshot references only. While waiting, del/reset can cancel an item
+  -- and new observations can still coalesce into the bounded live queue.
+  local items = {}
+  for _, item in pairs(parent._deferred) do
+    local pending = item.metric._pending_meta
+    if not pending or pending.retired then items[#items + 1] = item end
+  end
+  local store = parent.key_index
+  local can_yield = ngx.get_phase and can_yield_phases[ngx.get_phase()]
+  for first = 1, #items, 32 do
+    if first > 1 and (first - 1) % 256 == 0 and can_yield then ngx.sleep(0) end
+    local last = first - 1
+    for i = first, math_min(first + 31, #items) do
+      local item = items[i]
+      if parent._deferred[item.key] == item then
+        local sid, packed = store:published_sid(item)
+        if sid then
+          if pending_live(parent, item) then bind_slots(parent._counter, item, sid, packed) end
+          remove_pending(parent, item)
         else
-          if err then
-            m._log_error(err)
-          end
-          if entry and (item.expire_at <= 0 or ngx.now() < item.expire_at) then
-            if not entry.is_overflow and m.exptime and m.exptime > 0 then
-              c:touch_lease(entry.sid, m.exptime, entry.sid_bytes)
-            end
-            for slot, step in pairs(item.slots) do
-              c:incr_slot(entry.sid, slot, step, entry.sid_bytes)
-            end
-          end
+          last = last + 1
+          items[last] = item
         end
       end
+    end
+    local pos = first
+    while pos <= last do
+      local err
+      pos, err = store:with_registration_batch(replay_batch, parent, items, pos, last)
+      if not pos then
+        parent._deferred_retries = parent._deferred_retries + 1
+        parent:log_limited("retry", "Deferred registration will retry: ", err)
+        return
+      end
+      if pos <= last and can_yield then ngx.sleep(0) end
     end
   end
 end
@@ -828,7 +881,7 @@ local function flush_deferred_series(parent)
     end
   end
   if not parent._has_unsynced_meta
-      and (parent._deferred_count == 0 or not parent._deferred) then
+      and parent._deferred_count == 0 then
     return
   end
   parent._flushing_deferred = true
@@ -836,7 +889,6 @@ local function flush_deferred_series(parent)
   local ok, err = pcall(flush_deferred_inner, parent)
   parent._flush_owner = nil
   parent._flushing_deferred = false
-  parent._inflight_deleted = nil
   if not ok then
     parent:log_error("failed to flush deferred series: ", tostring(err))
   end
@@ -850,7 +902,7 @@ local function write_gauge(self, num, label_values, increment)
   if err then
     self._log_error(err)
     if not entry then
-      return
+      return nil, err
     end
   end
   local dict = self._dict
@@ -859,7 +911,7 @@ local function write_gauge(self, num, label_values, increment)
   if write then
     _, werr, forced = write(dict, entry.vkey0, num)
     if not werr and not forced then
-      return
+      return true
     end
   end
   if not write or werr == "not found" then
@@ -871,7 +923,7 @@ local function write_gauge(self, num, label_values, increment)
     end
     if dict:get(entry.skey) == nil then
       dict:delete(entry.vkey0)
-      return
+      return nil, "Gauge series was removed"
     end
   end
   if forced or werr then
@@ -879,14 +931,16 @@ local function write_gauge(self, num, label_values, increment)
       pcall(self._store.on_full_callback, ERR_MSG_LRU_EVICTION)
     end
     self._log_error_kv(self.name, num, werr or ERR_MSG_LRU_EVICTION)
+    return nil, werr or ERR_MSG_LRU_EVICTION
   end
+  return true
 end
 
 local function inc_gauge(self, value, label_values)
   local num = value == nil and 1 or tonumber(value)
   if not num or num ~= num then
     self._log_error_kv(self.name, value, "Invalid numeric value")
-    return
+    return nil, "Invalid numeric value"
   end
   return write_gauge(self, num, label_values, true)
 end
@@ -894,12 +948,12 @@ end
 local function set_gauge(self, value, label_values)
   if value == nil then
     self._log_error("No value passed for " .. self.name)
-    return
+    return nil, "Invalid numeric value"
   end
   local num = tonumber(value)
   if not num or num ~= num then
     self._log_error_kv(self.name, value, "Invalid numeric value")
-    return
+    return nil, "Invalid numeric value"
   end
   return write_gauge(self, num, label_values, false)
 end
@@ -928,9 +982,7 @@ local function record_delta(self, num, label_values, slot)
   local entry, err, ckey, label_suffix = resolve_series(self, label_values)
   if err then
     if not entry and ckey and can_defer_on_lock_timeout(err) then
-      if defer_series_slots(self, ckey, label_suffix, num, slot, 1) then
-        return
-      end
+      return defer_series_slots(self, ckey, label_suffix, num, slot)
     end
     self._log_error(err)
     if not entry then
@@ -1019,16 +1071,8 @@ local function del_metric_series(self, label_values)
   sync_before_delete(self)
   local parent = self.parent
   local dkey = self.name .. "\0" .. ckey
-  if parent._deferred and parent._deferred[dkey] then
-    parent._deferred[dkey] = nil
-    parent._deferred_count = parent._deferred_count - 1
-  end
-  if parent._flushing_deferred then
-    if not parent._inflight_deleted then
-      parent._inflight_deleted = {}
-    end
-    parent._inflight_deleted[dkey] = next_op_seq(parent)
-  end
+  local item = parent._deferred[dkey]
+  if item then remove_pending(parent, item) end
 
   if self.is_error_metric and self.label_count == 0 then
     self._dict:delete(self.name)
@@ -1050,14 +1094,8 @@ end
 
 local function reset_metric(self)
   sync_before_delete(self)
-  self._reset_seq = next_op_seq(self.parent)
-  if self.parent._deferred then
-    for dk, item in pairs(self.parent._deferred) do
-      if item.metric == self then
-        self.parent._deferred[dk] = nil
-        self.parent._deferred_count = self.parent._deferred_count - 1
-      end
-    end
+  for _, item in pairs(self.parent._deferred) do
+    if item.metric == self then remove_pending(self.parent, item) end
   end
 
   if self.is_error_metric and self.label_count == 0 then
@@ -1175,7 +1213,8 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
     lookup = {},
     lookup_cold = {},
     lookup_size = 0,
-    lookup_max_size = self.lookup_max_size,
+    lookup_max_size = self.lookup_max_size_per_metric[name] or self.lookup_max_size,
+    lookup_hits = 0, lookup_misses = 0, lookup_rotations = 0,
     parent = self,
     _log_error = function(...) self:log_error(...) end,
     _log_error_kv = function(...) self:log_error_kv(...) end,
@@ -1188,7 +1227,6 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
     max_slot = max_slot,
     max_series = self.max_series_per_metric,
     is_error_metric = (name == self.error_metric_name),
-    _reset_seq = 0,
   }
 
   if typ < TYPE_HISTOGRAM then
@@ -1234,6 +1272,14 @@ end
 -- Initialize the Prometheus module (call once from init_worker_by_lua_block, or
 -- init_by_lua_block + init_worker). When enabling metric TTLs (`exptime`) in
 -- production, prefer >= 3600s (hourly scale, well above `sync_interval`).
+local function size_option(name, value)
+  local n = to_finite_number(value)
+  if not n or n < 0 or n ~= math_floor(n) then
+    error("expect " .. name .. " to be a non-negative integer", 3)
+  end
+  return n
+end
+
 function Prometheus.init(dict_name, options_or_prefix)
   if ngx.get_phase() ~= "init" and ngx.get_phase() ~= "init_worker" then
     error("Prometheus.init can only be called from " ..
@@ -1249,6 +1295,10 @@ function Prometheus.init(dict_name, options_or_prefix)
       "Please define the dictionary using `lua_shared_dict`.", 2)
   end
 
+  self.lookup_max_size = DEFAULT_LOOKUP_MAX_SIZE
+  self.lookup_max_size_per_metric = {}
+  self.deferred_max_entries = 32768
+  self.deferred_max_bytes = 32 * 1024 * 1024
   local watermark_free_ratio = nil
   local on_full_callback = nil
   if type(options_or_prefix) == "table" then
@@ -1265,13 +1315,17 @@ function Prometheus.init(dict_name, options_or_prefix)
       self.sync_interval = DEFAULT_SYNC_INTERVAL
     end
     if options_or_prefix.lookup_max_size ~= nil then
-      local lms = tonumber(options_or_prefix.lookup_max_size)
-      if not lms or lms ~= lms or lms <= 0 or lms == math_huge then
-        error("expect lookup_max_size to be a positive number", 2)
+      self.lookup_max_size = size_option("lookup_max_size", options_or_prefix.lookup_max_size)
+    end
+    local sizes = options_or_prefix.lookup_max_size_per_metric
+    if sizes ~= nil then
+      if type(sizes) ~= "table" then error("expect lookup_max_size_per_metric to be a table", 2) end
+      for name, size in pairs(sizes) do
+        self.lookup_max_size_per_metric[name] = size_option("lookup_max_size_per_metric", size)
       end
-      self.lookup_max_size = lms
-    else
-      self.lookup_max_size = DEFAULT_LOOKUP_MAX_SIZE
+    end
+    for _, name in ipairs({"deferred_max_entries", "deferred_max_bytes"}) do
+      if options_or_prefix[name] ~= nil then self[name] = size_option(name, options_or_prefix[name]) end
     end
     if options_or_prefix.remove_expired_keys_interval ~= nil then
       local interval = tonumber(options_or_prefix.remove_expired_keys_interval)
@@ -1302,7 +1356,6 @@ function Prometheus.init(dict_name, options_or_prefix)
     self.prefix = options_or_prefix or ""
     self.error_metric_name = DEFAULT_ERROR_METRIC_NAME
     self.sync_interval = DEFAULT_SYNC_INTERVAL
-    self.lookup_max_size = DEFAULT_LOOKUP_MAX_SIZE
     self.remove_expired_keys_interval = MAX_REMOVE_EXPIRED_KEYS_INTERVAL
     self.auto_flush_expired = true
     self.on_full = "drop_new"
@@ -1322,9 +1375,11 @@ function Prometheus.init(dict_name, options_or_prefix)
 
   self.registry = {}
   self.metric_order = {}
-  self._deferred = nil
-  self._deferred_count = 0
-  self._op_seq = 0
+  self._deferred = {}
+  self._deferred_count, self._deferred_bytes = 0, 0
+  self._deferred_retries, self._deferred_dropped, self._history_lost = 0, 0, 0
+  self._observations_dropped = 0
+  self._next_log = {}
   self.key_index = series_store_lib.new(
     self.dict, KEY_INDEX_PREFIX,
     self.remove_expired_keys_interval, self.auto_flush_expired,
@@ -1707,7 +1762,7 @@ function Prometheus:metric_data(options)
         if meta then
           out_n = emit_metric_family(self, meta, series_list, output, out_n)
         else
-          self:log_error("Missing shared metric metadata for ", mname)
+          self:log_limited("metadata", "Missing shared metric metadata for ", mname)
         end
       end
     end
@@ -1794,7 +1849,26 @@ function Prometheus:record_overflow(metric_name, reason)
 end
 
 function Prometheus:stats()
-  return self.key_index:stats()
+  local stats = self.key_index:stats()
+  stats.pending = {
+    entries = self._deferred_count, bytes = self._deferred_bytes,
+    retries = self._deferred_retries, dropped = self._deferred_dropped,
+    history_lost = self._history_lost, dropped_observations = self._observations_dropped,
+  }
+  stats.lookup = {}
+  for name, m in pairs(self.registry) do
+    stats.lookup[name] = {hits = m.lookup_hits, misses = m.lookup_misses, rotations = m.lookup_rotations}
+  end
+  return stats
+end
+
+function Prometheus:log_limited(kind, ...)
+  local now = ngx.now()
+  if now >= (self._next_log[kind] or 0) then
+    self._next_log[kind] = now + 5
+    ngx.log(ngx.ERR, ...)
+  end
+  self.dict:incr(self.error_metric_name, 1, 0)
 end
 
 function Prometheus:log_error(...)

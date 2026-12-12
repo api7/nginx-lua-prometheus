@@ -2489,7 +2489,7 @@ function TestPrometheus:testCrossWorkerRevivalIsolationOverflowUTF8AndLockTimeou
   w1._counter:sync()
   self.dict:delete("__ngx_prom__v2_idx_lock")
   local post_lock_samples = parse_samples(w1)
-  luaunit.assertNil(post_lock_samples['xw_revive{k="stuck_lock_test"}'])
+  luaunit.assertEquals(post_lock_samples['xw_revive{k="stuck_lock_test"}'], 1)
   luaunit.assertEquals(post_lock_samples["nginx_metric_errors_total"], err_before_stuck + 1)
 
   -- Simulate lock stolen by another worker during critical section (stalled >5s TTL):
@@ -3871,7 +3871,7 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   ngx.logs = nil
 
   -- 1. Concurrent coroutine sync() / metric_data() waits for in-flight _flushing_deferred
-  --    even after parent._deferred was detached, and mid-flight del()/reset() never resurrects!
+  --    while the queue stays live, and mid-flight del()/reset() never resurrects!
   local orig_co_sleep = ngx.sleep
   local d_co = setmetatable({now_fn = function() return t_def end}, SimpleDict)
   ngx.shared.co_sync_dict = d_co
@@ -3886,10 +3886,9 @@ function TestPrometheus.testEmptyHistogramBucketsLoggingAndConcurrencyGuards()
   local co_b = coroutine.create(function() return parse_samples(p_co) end)
   luaunit.assertTrue(coroutine.resume(co_a))
   luaunit.assertEquals(coroutine.status(co_a), "suspended")
-  luaunit.assertNil(p_co._deferred)
-  luaunit.assertEquals(p_co._deferred_count, 0)
+  luaunit.assertEquals(p_co._deferred_count, 1)
   luaunit.assertTrue(p_co._flushing_deferred)
-  -- Coroutine B enters parse_samples -> sync() while _deferred is already nil, and MUST wait!
+  -- Coroutine B enters parse_samples -> sync() while the first sync waits on the lock, and MUST wait!
   luaunit.assertTrue(coroutine.resume(co_b))
   luaunit.assertEquals(coroutine.status(co_b), "suspended")
   d_co:delete("__ngx_prom__v2_idx_lock")
@@ -4013,6 +4012,279 @@ function TestPrometheus:testCachedGaugeConditionalWriteRacesDelete()
     g:inc(1, {"a"})
     luaunit.assertEquals(parse_samples(peer)['race_gauge{route="a"}'], 43)
   end
+end
+
+-- Distinct dictionary names give each simulated worker its own counter buffers
+-- and sync hook, while the shared dictionary itself stays identical.
+local function new_peer(p, name, options)
+  ngx.shared[name] = p.dict
+  local peer = require("prometheus").init(name, options)
+  luaunit.assertTrue(peer._counter.state ~= p._counter.state)
+  return peer
+end
+
+local function blocked_log(p, fn)
+  local phase, lock = ngx.get_phase, p.key_index.lock_key
+  assert(p.dict:add(lock, "busy"))
+  ngx.get_phase = function() return "log" end
+  local ok, err = pcall(fn)
+  ngx.get_phase = phase
+  p.dict:delete(lock)
+  assert(ok, err)
+end
+
+function TestPrometheus:testRemoteDeleteFiltersPendingByLabelAndFamily()
+  local a = self.p
+  local b = new_peer(a, "peer_delete")
+  local ca, cb = a:counter("remote", nil, {"k"}), b:counter("remote", nil, {"k"})
+  local x, y = {"x"}, {"y"}
+  blocked_log(a, function()
+    ca:inc(7, x)
+    ca:inc(8, y)
+  end)
+  cb:inc(11, x)
+  cb:del(x)
+  cb:inc(3, x)
+  b._counter:sync()
+  local samples = parse_samples(a)
+  luaunit.assertEquals(samples['remote{k="x"}'], 3)
+  luaunit.assertEquals(samples['remote{k="y"}'], 8)
+
+  blocked_log(a, function() ca:inc(7, {"reset"}) end)
+  cb:reset()
+  cb:inc(3, {"reset"})
+  b._counter:sync()
+  samples = parse_samples(a)
+  luaunit.assertEquals(samples['remote{k="reset"}'], 3)
+  luaunit.assertNil(samples['remote{k="y"}'])
+end
+
+function TestPrometheus:testRemoteDeleteAbsentAndRequeueBeforeReplay()
+  local a, x = self.p, {"x"}
+  local b = new_peer(a, "peer_absent")
+  local ca, cb = a:counter("absent", nil, {"k"}), b:counter("absent", nil, {"k"})
+  blocked_log(a, function() ca:inc(7, x) end)
+  cb:del(x)
+  blocked_log(a, function() ca:inc(3, x) end)
+  luaunit.assertEquals(parse_samples(a)['absent{k="x"}'], 3)
+  cb:del(x)
+  blocked_log(a, function() ca:inc(11, x) end)
+  cb:reset()
+  luaunit.assertNil(parse_samples(a)['absent{k="x"}'])
+  luaunit.assertEquals(a:stats().pending.bytes, 0)
+end
+
+function TestPrometheus:testRemoteDeleteWhileWaitingDoesNotRemoveReplacement()
+  local a, d, x = self.p, self.dict, {"x"}
+  local b = new_peer(a, "peer_wait")
+  local ca, cb = a:counter("waiting", nil, {"k"}), b:counter("waiting", nil, {"k"})
+  blocked_log(a, function() ca:inc(7, x) end)
+  local phase, old_sleep = ngx.get_phase, ngx.sleep
+  d:set(a.key_index.lock_key, "busy")
+  ngx.get_phase = function() return "timer" end
+  ngx.sleep = function()
+    ngx.sleep = old_sleep
+    d:delete(a.key_index.lock_key)
+    cb:del(x)
+    cb:inc(3, x)
+    b._counter:sync()
+  end
+  a._counter:sync()
+  ngx.get_phase, ngx.sleep = phase, old_sleep
+  luaunit.assertEquals(parse_samples(a)['waiting{k="x"}'], 3)
+end
+
+function TestPrometheus:testMissingDeletionHistoryRejectsOldDeltas()
+  local p, c = self.p, self.counter3
+  blocked_log(p, function() c:inc(7, {"x"}) end)
+  self.dict:delete(p.key_index.kp .. "J")
+  blocked_log(p, function() c:inc(3, {"x"}) end)
+  luaunit.assertEquals(parse_samples(p)['metric3{f3="x"}'], 3)
+  local pending = p:stats().pending
+  luaunit.assertEquals(pending.history_lost, 1)
+  luaunit.assertEquals(pending.dropped, 1)
+end
+
+function TestPrometheus:testDeferredLayoutABA()
+  local a = self.p
+  local b = new_peer(a, "peer_layout")
+  local c = new_peer(a, "peer_back")
+  local h = a:histogram("layout_aba", nil, nil, {1})
+  blocked_log(a, function() h:observe(7) end)
+  b:histogram("layout_aba", nil, nil, {10})
+  c:histogram("layout_aba", nil, nil, {1}):observe(3)
+  c._counter:sync()
+  luaunit.assertEquals(parse_samples(a).layout_aba_sum, 3)
+end
+
+function TestPrometheus:testPendingBatchBoundedAndIndependentFromCache()
+  local p = new_peer(self.p, "peer_batch", {lookup_max_size = 0, deferred_max_entries = 65})
+  local h, d = p:histogram("duration", nil, {"route"}, {1, 5}), self.dict
+  local attempts = 0
+  d.add = function(dict, key, ...)
+    if key == p.key_index.lock_key then attempts = attempts + 1 end
+    return SimpleDict.add(dict, key, ...)
+  end
+  blocked_log(p, function()
+    h:observe(1, {"1"})
+    local first = attempts
+    for _ = 1, 999 do h:observe(4, {"1"}) end
+    luaunit.assertEquals(attempts, first)
+    for i = 2, 66 do h:observe(7, {tostring(i)}) end
+  end)
+  local stats = p:stats()
+  luaunit.assertEquals(stats.pending.entries, 65)
+  luaunit.assertEquals(stats.pending.dropped, 1)
+  luaunit.assertTrue(stats.pending.bytes > 0)
+  attempts = 0
+  p._counter:sync()
+  luaunit.assertEquals(attempts, 3)
+  d.add = nil
+  local rows = parse_samples(p)
+  luaunit.assertEquals(rows['duration_bucket{route="1",le="1"}'], 1)
+  luaunit.assertEquals(rows['duration_bucket{route="1",le="5"}'], 1000)
+  luaunit.assertEquals(rows['duration_count{route="1"}'], 1000)
+  luaunit.assertEquals(rows['duration_sum{route="1"}'], 3997)
+  luaunit.assertEquals(rows['duration_sum{route="65"}'], 7)
+  luaunit.assertNil(rows['duration_sum{route="66"}'])
+  luaunit.assertEquals(p:stats().pending.bytes, 0)
+end
+
+function TestPrometheus:testPendingByteBudgetAndCacheOptions()
+  local p = new_peer(self.p, "peer_cache", {
+    lookup_max_size = 1, lookup_max_size_per_metric = {uncached = 0}, deferred_max_bytes = 500,
+  })
+  local c = p:counter("uncached", nil, {"k"})
+  blocked_log(p, function()
+    c:inc(1, {"a"})
+    c:inc(2, {string.rep("x", 256)})
+  end)
+  luaunit.assertEquals(p:stats().pending.entries, 1)
+  luaunit.assertEquals(p:stats().pending.dropped, 1)
+  p._counter:sync()
+  c:inc(3, {"a"})
+  c:inc(4, {"a"})
+  luaunit.assertEquals(c.lookup_size, 0)
+  luaunit.assertEquals(parse_samples(p)['uncached{k="a"}'], 8)
+  local cached = p:counter("cached", nil, {"k"})
+  cached:inc(1, {"a"})
+  cached:inc(2, {"a"})
+  cached:inc(1, {"b"})
+  local stats = p:stats().lookup.cached
+  luaunit.assertEquals({stats.hits, stats.misses, stats.rotations}, {1, 2, 1})
+  for _, opt in ipairs({{deferred_max_entries = -1}, {deferred_max_bytes = 0.1},
+                       {lookup_max_size_per_metric = {a = -1}}}) do
+    luaunit.assertError(require("prometheus").init, "metrics", opt)
+  end
+end
+
+function TestPrometheus:testVerifiedDescriptorRepair()
+  local p, d = self.p, self.dict
+  local m, g = p.key_index.kp .. "Mmetric1", p.key_index.kp .. "Gmetric1"
+  self.counter1:inc(5)
+  p._counter:sync()
+  local descriptor = d:get(m)
+  d:delete(m)
+  local phase = ngx.get_phase
+  ngx.get_phase = function() return "timer" end
+  p._counter:sync()
+  ngx.get_phase = phase
+  luaunit.assertEquals(d:get(m), descriptor)
+  luaunit.assertEquals(parse_samples(p).metric1, 5)
+  d:delete(m)
+  d:delete(g)
+  p.key_index:repair_descriptor(self.counter1)
+  luaunit.assertNil(d:get(m))
+end
+
+function TestPrometheus:testRebuiltDictionaryIsolatesOutstandingSID()
+  local d, a = self.dict, self.p
+  self.counter1:inc(7)
+  local old_sid = a:stats().next_sid
+  d:flush_all()
+  d:flush_expired(0)
+  local b = require("prometheus").init("metrics")
+  local g = b:gauge("reused_sid")
+  luaunit.assertTrue(g:set(42))
+  luaunit.assertEquals(b:stats().next_sid, old_sid)
+  luaunit.assertTrue(a.key_index.kp ~= b.key_index.kp)
+  a._counter:sync()
+  luaunit.assertEquals(parse_samples(b).reused_sid, 42)
+end
+
+function TestPrometheus:testCheckedGaugePair()
+  local g = self.gauge1
+  local ok, err
+  blocked_log(self.p, function() ok, err = g:inc(1) end)
+  luaunit.assertNil(ok)
+  luaunit.assertStrContains(err, "lock timeout")
+  if ok then g:inc(-1) end
+  luaunit.assertNil(parse_samples(self.p).gauge1)
+  luaunit.assertTrue(g:inc(-1))
+  luaunit.assertEquals(parse_samples(self.p).gauge1, -1)
+end
+
+function TestPrometheus:testPublishedPendingSkipsHeldLock()
+  local p, d = self.p, self.dict
+  local peer = new_peer(p, "peer_published")
+  local other = peer:counter("metric3", "Metric 3", {"f3"})
+  blocked_log(p, function() self.counter3:inc(7, {"x"}) end)
+  other:inc(3, {"x"})
+  peer._counter:sync()
+  d:set(p.key_index.lock_key, "held")
+  p._counter:sync()
+  d:delete(p.key_index.lock_key)
+  luaunit.assertEquals(p:stats().pending.retries, 0)
+  luaunit.assertEquals(p:stats().pending.entries, 0)
+  luaunit.assertEquals(parse_samples(peer)['metric3{f3="x"}'], 10)
+end
+
+function TestPrometheus:testJournalWrapFailsClosed()
+  local p = self.p
+  local b = new_peer(p, "peer_wrap")
+  local other = b:counter("metric3", "Metric 3", {"f3"})
+  blocked_log(p, function()
+    self.counter3:inc(3, {"x"})
+    self.counter3:inc(4, {"x"})
+  end)
+  for i = 1, 257 do other:del({tostring(i)}) end
+  luaunit.assertNil(parse_samples(p)['metric3{f3="x"}'])
+  local stats = p:stats().pending
+  luaunit.assertEquals(stats.history_lost, 1)
+  luaunit.assertEquals(stats.dropped_observations, 2)
+end
+
+function TestPrometheus:testDeferredOverflowAndTimeSlice()
+  local p = new_peer(self.p, "peer_slice", {max_series_per_metric = 4, on_full = "overflow"})
+  local c = p:counter("slice", nil, {"k"})
+  blocked_log(p, function()
+    for i = 1, 19 do c:inc(1, {tostring(i)}) end
+  end)
+  local phase, now, update = ngx.get_phase, ngx.now, ngx.update_time
+  local t = now()
+  ngx.now = function() return t end
+  ngx.update_time = function() t = t + 0.003 end
+  ngx.get_phase = function() return "timer" end
+  p._counter:sync()
+  ngx.get_phase, ngx.now, ngx.update_time = phase, now, update
+  local samples = parse_samples(p)
+  luaunit.assertEquals(samples['slice{k="__overflow__"}'], 16)
+  luaunit.assertEquals(p:stats().pending.entries, 0)
+  luaunit.assertEquals(p:stats().pending.dropped, 0)
+end
+
+function TestPrometheus:testPendingSurvivesDescriptorRepairDelay()
+  local p, d = self.p, self.dict
+  blocked_log(p, function() self.counter1:inc(5) end)
+  d:delete(p.key_index.kp .. "Mmetric1")
+  p._counter:sync()
+  luaunit.assertEquals(p:stats().pending.entries, 1)
+  local phase = ngx.get_phase
+  ngx.get_phase = function() return "timer" end
+  p._counter:sync()
+  ngx.get_phase = phase
+  luaunit.assertEquals(parse_samples(p).metric1, 5)
+  luaunit.assertEquals(p:stats().pending.entries, 0)
 end
 
 os.exit(luaunit.run())

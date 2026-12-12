@@ -169,7 +169,6 @@ local function acquire_lock(self, timeout_sec, non_evicting)
         dict:compare_expire(lock_key, token)
         return nil, "retired metrics namespace", false
       end
-      self._lock_token = token
       return token, nil, forcible == true
     end
     return nil, err, false
@@ -218,8 +217,7 @@ local function acquire_lock(self, timeout_sec, non_evicting)
 
   local wait_s = timeout_sec or 0.05
   local deadline = ngx.now and (ngx.now() + wait_s) or nil
-  local max_iters = 200000
-  for i = 1, max_iters do
+  for _ = 1, math_max(1, math_floor(wait_s * 1000) + 1) do
     local tok, err, f = try_lock()
     if tok then
       return tok, nil, f
@@ -227,24 +225,73 @@ local function acquire_lock(self, timeout_sec, non_evicting)
     if err ~= "exists" then
       return nil, err, false
     end
-    if i % 64 == 0 then
-      ngx.sleep(0.001)
-      if deadline and ngx.now() >= deadline then
-        break
-      end
-    end
+    if wait_s <= 0 then break end
+    ngx.sleep(0.001)
+    if deadline and ngx.now() >= deadline then break end
   end
   return nil, "lock timeout", false
 end
 
 local function release_lock(self, token)
   local ok, err = self.dict:compare_expire(self.lock_key, token)
-  if self._lock_token == token then
-    self._lock_token = nil
-  end
   if not ok and err ~= "lock ownership lost" then
     ngx.log(ngx.ERR, "failed to release series index lock: ", err)
   end
+end
+
+-- Only needed once a worker has pending writes without a SID. One byte
+-- selects a ring slot, 12 random bytes distinguish wraparound and eviction.
+-- A missing link must never let an old delta attach to a replacement SID.
+function SeriesStore:pending_revision()
+  local key = self.kp .. "J"
+  local head = self.dict:get(key)
+  if head then return head end
+  local nonce = require("resty.random").bytes(12)
+  if not nonce then return nil end
+  self.dict:safe_add(key, "\0" .. nonce)
+  return self.dict:get(key)
+end
+
+-- Called under the index lock. Publish the link before advancing the head.
+local function invalidate_pending(self, target)
+  local dict, key = self.dict, self.kp .. "J"
+  local old = dict:get(key)
+  if not old then return end
+  local slot = string_char((string_byte(old) + 1) % 256)
+  local nonce = require("resty.random").bytes(12)
+  local head = nonce and slot .. nonce
+  if not head or not dict:safe_set(key .. slot, head .. old .. target)
+      or not dict:safe_set(key, head) then
+    dict:delete(key)
+  end
+end
+
+function SeriesStore:can_replay(item)
+  local key = self.kp .. "J"
+  local head = self.dict:get(key)
+  local cursor = head
+  local name = item.metric.name
+  for i = 0, 256 do
+    if cursor == item.revision then
+      item.revision = head
+      return true
+    end
+    if not cursor or i == 256 then break end
+    local link = self.dict:get(key .. string_sub(cursor, 1, 1))
+    if not link or string_sub(link, 1, 13) ~= cursor then break end
+    local target = string_sub(link, 27)
+    if target == name or target == name .. "\0" .. item.label_suffix then
+      return false
+    end
+    -- A pending declaration can cross its own publication, never a
+    -- different layout, even if the original layout later reappears.
+    if string_sub(target, 1, #name + 2) == "\0" .. name .. "\0"
+        and string_sub(target, #name + 3) ~= item.declaring then
+      return false
+    end
+    cursor = string_sub(link, 14, 26)
+  end
+  return false, "pending deletion history lost"
 end
 
 local function bump_del_ver(self)
@@ -605,6 +652,9 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     return false, cutoff_sid, err
   end
   local wrote_meta, meta_err, meta_f = publish_meta()
+  if wrote_meta then
+    invalidate_pending(self, "\0" .. metric_name .. "\0" .. buf)
+  end
   release_lock(self, locked2)
   log_ctl_write("metric metadata", wrote_meta, meta_err, meta_f)
   local forced2 = f_lock2 or meta_f
@@ -1495,6 +1545,24 @@ function SeriesStore:lookup_sid(metric_name, label_suffix, max_slot, exptime,
                              prealloc_slot0, expected_metric)
 end
 
+-- Pure read: never revive, claim a raw reservation or extend a lease here.
+-- The caller checks the journal *after* reading D. From that point onward
+-- only this particular SID can receive the delta, even after a peer delete.
+function SeriesStore:published_sid(item)
+  local m = item.metric
+  if item.expire_at or not m._meta_synced then return end
+  local key = self.kp .. "D" .. m.name .. "\0" .. item.label_suffix
+  if #key > MAX_SHDICT_KEY_LEN then return end
+  local sid = self.dict:get(key)
+  if not sid then return end
+  local packed = encode_u48(sid)
+  local record = self.dict:get(self.kp .. "S" .. packed)
+  if record and string_byte(record, 8) == 0 and string_byte(record, 7) >= m.max_slot
+      and not self:metric_layout_error(m.name, m) then
+    return sid, packed
+  end
+end
+
 local function metric_count_locked(self, key, name)
   local count = self.dict:get(key)
   if count ~= nil then
@@ -1525,7 +1593,7 @@ end
 
 local function register_series_internal(self, metric_name, label_suffix, max_slot,
                                         exptime, err_msg_lru_eviction, max_series,
-                                        prealloc_slot0, bypass_watermark, expected_metric)
+                                        prealloc_slot0, bypass_watermark, expected_metric, batch)
   local dict = self.dict
   local kp = self.kp
   local dkey = kp .. "D" .. metric_name .. "\0" .. label_suffix
@@ -1535,52 +1603,64 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
 
   local full_err_msg = err_msg_lru_eviction or DEFAULT_FULL_ERR
   local err_suffix = "; key index: add series: " .. metric_name .. label_suffix
+  local function full(suffix)
+    if not batch then return report_eviction(self, full_err_msg, suffix) end
+    batch.full = true
+    return full_err_msg .. (suffix or "")
+  end
   local function format_warn(lerr, forced)
     if not lerr and not forced then
       return nil
     end
     if not lerr or lerr == "lru eviction" or lerr == "no memory" then
-      return report_eviction(self, full_err_msg, err_suffix)
+      return full(err_suffix)
     end
     return lerr
   end
 
-  local existing, existing_bytes, lookup_err, revived = lookup_existing_sid(
-    self, dict:get(dkey), metric_name, max_slot, exptime, prealloc_slot0, expected_metric)
-  if existing or lookup_err then
-    return existing, existing_bytes, format_warn(lookup_err, not existing), revived
-  end
-
   local function notify_full(reason)
-    local msg = report_eviction(self, full_err_msg)
+    local msg = full()
     return reason and (msg .. ": " .. reason) or msg
   end
 
-  -- Unlocked fast-path checks before contending on v2_idx_lock
-  local now_pre = ngx.now and ngx.now() or 0
-  if max_series and max_series > 0 then
-    local cur_mcnt = dict:get(self.prefix .. "mcnt:" .. metric_name) or 0
-    if cur_mcnt >= max_series and not can_try_reclaim_expired(self, dict, now_pre) then
-      return nil, nil, "metric_max_series_exceeded"
+  local locked, lock_err, f_lock
+  if not batch then
+    local existing, existing_bytes, lookup_err, revived = lookup_existing_sid(
+      self, dict:get(dkey), metric_name, max_slot, exptime, prealloc_slot0, expected_metric)
+    if existing or lookup_err then
+      return existing, existing_bytes, format_warn(lookup_err, not existing), revived
+    end
+
+    -- Unlocked fast-path checks before contending on v2_idx_lock
+    local now_pre = ngx.now and ngx.now() or 0
+    if max_series and max_series > 0 then
+      local cur_mcnt = dict:get(self.prefix .. "mcnt:" .. metric_name) or 0
+      if cur_mcnt >= max_series and not can_try_reclaim_expired(self, dict, now_pre) then
+        return nil, nil, "metric_max_series_exceeded"
+      end
+    end
+
+    if not bypass_watermark and is_below_watermark(self, dict) then
+      if not can_try_reclaim_expired(self, dict, now_pre) then
+        return nil, nil, notify_full()
+      end
+    end
+
+    locked, lock_err, f_lock = acquire_lock(self)
+    if not locked then
+      if lock_err == "no memory" then
+        return nil, nil, notify_full(lock_err)
+      end
+      return nil, nil, "Failed to acquire series index lock: " .. tostring(lock_err)
     end
   end
-
-  if not bypass_watermark and is_below_watermark(self, dict) then
-    if not can_try_reclaim_expired(self, dict, now_pre) then
-      return nil, nil, notify_full()
-    end
-  end
-
-  local locked, lock_err, f_lock = acquire_lock(self)
-  if not locked then
-    if lock_err == "no memory" then
-      return nil, nil, notify_full(lock_err)
-    end
-    return nil, nil, "Failed to acquire series index lock: " .. tostring(lock_err)
+  -- A batch owns the outer lock through validation and delta binding.
+  local function unlock()
+    if locked then release_lock(self, locked) end
   end
   local layout_err = self:metric_layout_error(metric_name, expected_metric)
   if layout_err then
-    release_lock(self, locked)
+    unlock()
     return nil, nil, layout_err, false
   end
 
@@ -1592,22 +1672,22 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
       local ok, lerr, rev, nsid, nsb =
         renew_or_revive_lease_locked(self, sid, sid_bytes, exptime, max_slot, prealloc_slot0)
       if ok then
-        release_lock(self, locked)
+        unlock()
         return nsid or sid, nsb or sid_bytes, format_warn(lerr, f_lock), rev
       end
       if lerr ~= "reclaimed" then
-        release_lock(self, locked)
+        unlock()
         return nil, nil, format_warn(lerr, true), false
       end
       dict:delete(dkey)
     else
       local ok, lerr = ensure_no_expiry_locked(self, sid, sid_bytes, max_slot, expected_metric ~= nil)
       if ok then
-        release_lock(self, locked)
+        unlock()
         return sid, sid_bytes, format_warn(lerr, f_lock), false
       end
       if lerr ~= "reclaimed" then
-        release_lock(self, locked)
+        unlock()
         return nil, nil, format_warn(lerr, true), false
       end
       dict:delete(dkey)
@@ -1631,7 +1711,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
         if did_reclaim then
           arm_reclaim_cooldown(self, dict, now)
         end
-        release_lock(self, locked)
+        unlock()
         return nil, nil, "metric_max_series_exceeded"
       end
     end
@@ -1646,7 +1726,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     end
     if is_below_watermark(self, dict) then
       arm_reclaim_cooldown(self, dict, now)
-      release_lock(self, locked)
+      unlock()
       return nil, nil, notify_full()
     end
   end
@@ -1671,7 +1751,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     if sid_err == "no memory" and did_reclaim then
       arm_reclaim_cooldown(self, dict, ngx.now and ngx.now() or 0)
     end
-    release_lock(self, locked)
+    unlock()
     if sid_err == "no memory" then
       return nil, nil, notify_full(sid_err)
     end
@@ -1860,7 +1940,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
   local mc_val, mc_err, f_mc = dict:incr(mcnt_key, 1, cur_mcnt)
   if not mc_val and cur_mcnt ~= nil then
     log_ctl_write("metric series counter", false, mc_err, f_mc)
-    release_lock(self, locked)
+    unlock()
     return nil, nil, mc_err == "no memory" and notify_full(mc_err) or mc_err
   elseif not mc_val and mc_err ~= "not found" then
     -- An uncapped writer may proceed; force the next capped writer to recount.
@@ -1894,7 +1974,7 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
     if is_oom and did_reclaim then
       arm_reclaim_cooldown(self, dict, ngx.now and ngx.now() or 0)
     end
-    release_lock(self, locked)
+    unlock()
     if is_oom then
       return nil, nil, notify_full(commit_err)
     end
@@ -1907,10 +1987,10 @@ local function register_series_internal(self, metric_name, label_suffix, max_slo
   local ac_val, ac_err, f_ac = dict:incr(self.active_cnt_key, 1, 0)
   log_ctl_write("active_series counter", ac_val ~= nil and ac_err == nil, ac_err, f_ac)
 
-  release_lock(self, locked)
+  unlock()
 
   if f_lock or f1 or f2 or f3 or f4 or f7 or f_ac or f_mc then
-    local full_err = report_eviction(self, full_err_msg, err_suffix)
+    local full_err = full(err_suffix)
     return new_sid, sid_bytes, full_err, false
   end
 
@@ -1971,7 +2051,7 @@ end
 
 function SeriesStore:get_or_create(metric_name, label_suffix, max_slot, exptime,
                                    err_msg_lru_eviction, max_series, prealloc_slot0,
-                                   bypass_watermark, expected_metric)
+                                   bypass_watermark, expected_metric, batch)
   local normalized, err = normalize_exptime(exptime)
   if err then
     return nil, nil, err
@@ -1979,7 +2059,20 @@ function SeriesStore:get_or_create(metric_name, label_suffix, max_slot, exptime,
   -- register_series_internal already checks D and the layout before locking.
   return register_series_internal(self, metric_name, label_suffix, max_slot,
     normalized, err_msg_lru_eviction, max_series, prealloc_slot0 ~= false,
-    bypass_watermark == true, expected_metric)
+    bypass_watermark == true, expected_metric, batch)
+end
+
+-- The callback is internal and must not yield. Report pressure after unlock
+-- because a user callback may scrape recursively.
+function SeriesStore:with_registration_batch(fn, parent, items, first, last)
+  local token, err, forced = acquire_lock(self)
+  if not token then return nil, err end
+  local batch = {}
+  local ok, next_item = pcall(fn, parent, items, first, last, batch)
+  release_lock(self, token)
+  if forced or batch.full then report_eviction(self, self.full_err_msg) end
+  if not ok then error(next_item) end
+  return next_item
 end
 
 -- Scans can yield before deletion. Check the handle inside each mutation
@@ -2042,7 +2135,7 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
     end
   end
 
-  if #to_delete == 0 then
+  if #to_delete == 0 and not dict:get(kp .. "J") then
     if not silent_if_missing then
       ngx.log(ngx.ERR, "Trying to remove non-existent key: ", metric_name, label_suffix)
     end
@@ -2057,6 +2150,7 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
     return lock_err or err_msg_lru_eviction or "lock timeout"
   end
 
+  invalidate_pending(self, metric_name .. "\0" .. label_suffix)
   local cur_dsid = dict:get(dkey)
   if cur_dsid and not seen[cur_dsid] then
     to_delete[#to_delete + 1] = cur_dsid
@@ -2105,9 +2199,6 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
   local dict = self.dict
   local kp = self.kp
   local max_pos = self:get_max_pos()
-  if max_pos <= 0 then
-    return nil
-  end
 
   local can_yield = ngx.get_phase and can_yield_phases[ngx.get_phase()]
   local to_delete = {}
@@ -2126,14 +2217,14 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
   end
 
   local total = #to_delete
-  if total == 0 then
+  if total == 0 and not (expected_metric and dict:get(kp .. "J")) then
     return nil
   end
 
   local batch_size = 32
   local any_forcible = false
   local last_verr
-  for start_i = 1, total, batch_size do
+  for start_i = 1, math_max(1, total), batch_size do
     local locked, lock_err, f_lock = acquire_removal_lock(self, lock_timeout_sec, expected_metric)
     if not locked then
       if lock_err == "no memory" then
@@ -2145,6 +2236,9 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
     if expected_descriptor ~= nil and (dict:get(kp .. "M" .. metric_name) or false) ~= expected_descriptor then
       release_lock(self, locked)
       return ERR_META_CHANGED
+    end
+    if expected_metric and start_i == 1 then
+      invalidate_pending(self, metric_name)
     end
     local end_i = math_min(start_i + batch_size - 1, total)
     for idx = start_i, end_i do
