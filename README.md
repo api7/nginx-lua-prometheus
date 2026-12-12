@@ -8,12 +8,13 @@ expose them on a separate web page to be pulled by
 
 ## Installation
 
-To use this library, you will need the [ngx_lua](
-https://github.com/openresty/lua-nginx-module) nginx module. You can either use
-a lua-enabled nginx-based server like [OpenResty](https://openresty.org/en/),
-or a regular nginx server with the module enabled: for example, on Debian 10 you
-can simply install `libnginx-mod-http-lua` (but please read the [known issues](
-#known-issues) if you use a later Debian version).
+Version 2.x requires [OpenResty 1.31.9.1](https://openresty.org/en/changelog-1031009.html)
+or later, or an Nginx build whose Lua module and `lua-resty-core` provide
+atomic `ngx.shared.DICT:compare_expire`. The series index uses this operation
+to release only the acquiring worker's lock. Initialization fails if the
+runtime lacks this capability. The library also uses `resty.random` from
+`lua-resty-string` (bundled with OpenResty) to identify each shared directory
+and its pending-write history.
 
 The library file - `prometheus.lua` - needs to be available in `LUA_PATH`. If
 this is the only Lua library you use, you can just point `lua_package_path` to
@@ -106,42 +107,83 @@ section of nginx configuration.
   * `sync_interval` (number): sets per-worker counter sync interval in seconds.
     This sets the boundary on eventual consistency of counter metrics. Defaults
     to 1.
-  * `lookup_max_size` (number): maximum size of a per-metric lookup table
-    maintained by each worker to cache full metric names. Defaults to 1000.
-    If you have metrics with extremely high cardinality and lots of available
-    RAM, you might want to increase this to avoid cache getting flushed too
-    often. Decreasing this makes sense if you have a very large number of
-    metrics or need to minimize memory usage of this library.
+  * `lookup_max_size` (number): maximum size of each generation in the
+    two-generation per-metric worker lookup cache (`hot` and `cold`). Defaults
+    to 4096 (up to 8192 cached series across both generations per metric per
+    worker). A lookup reads the shared deletion version to invalidate stale
+    entries. A hit in the `cold` generation promotes the entry to `hot` in the
+    worker's local cache. Set this to 0 to disable the lookup cache.
+  * `lookup_max_size_per_metric` (table): override the generation size for
+    selected unprefixed metric names. For example, `{http_latency = 15000}`
+    can fit three latency types for 5000 routes in one generation. Larger
+    caches consume more Lua memory on every worker.
+  * `deferred_max_entries` and `deferred_max_bytes` (non-negative integers)
+    bound pending counter and histogram registrations per client on each
+    worker. Defaults are 32768 entries and 32 MiB. Zero disables queuing.
+    The byte budget charges both encoded keys, 128 bytes of overhead and
+    16 bytes for each possible slot. Actual Lua heap usage varies. These
+    limits are independent of the lookup cache and active series cap.
+  * `watermark_free_ratio` (number): fraction of `lua_shared_dict` capacity
+    reserved as an admission threshold before rejecting brand-new series
+    registrations (`0` disables the watermark check). Defaults to `0.05` (5%,
+    with a default floor of `min(64 KiB, 10% of capacity)` and ceiling of
+    8 MiB; explicit positive ratios use `capacity * ratio` directly). While
+    reusable scan positions exist in the shared free-stack (`F<top>`), new
+    series are allowed to reuse those recycled positions via non-evicting
+    `safe_set` (falling back to `on_full` if the target slab class has no free
+    slots) so slab pages already partitioned before deletion or TTL reclamation
+    remain usable. This admission threshold avoids evicting
+    existing active series or cold histogram tail buckets during normal
+    cardinality spikes; it is not an absolute guarantee against eviction — if
+    the dictionary is completely exhausted (for example, `watermark_free_ratio = 0`
+    or reserved headroom is consumed by lazy bucket / `__overflow__` writes),
+    eviction-capable operations such as lock `dict:add` or `dict:incr` can still
+    trigger LRU evictions, which are logged as `ERR` and reported after they occur.
+    If a family loses its shared descriptor, a worker with a byte-identical
+    registration and surviving recovery copy can restore it under the index
+    lock during timer sync (checked at most once every five seconds). This
+    preserves existing samples. Uncached writes can fail until recovery.
+    If the recovery copy is missing too, free space or enlarge the dictionary
+    and register again from the current configuration after old workers stop.
+    An explicit registration without a live descriptor can discard old samples.
+    If registration is deferred, its retry preserves any different descriptor
+    another worker has published in the meantime.
+    If a worker runs out of space allocating a histogram bucket during sync,
+    it drops that series' buffered observations for the current batch and logs
+    the error. Its sum and bucket counts keep their previous values. Other
+    series in the same batch can still flush.
+  * `on_full` (string): policy when a new series cannot be registered due to
+    dictionary watermark or `max_series_per_metric`. `"drop_new"` (default)
+    drops only the new series and increments the error metric; `"overflow"`
+    aggregates excess series into a pre-allocated `__overflow__` label tuple.
+  * `max_series_per_metric` (number): optional per-metric active series cap
+    (when `on_full = "overflow"`, this total includes the reserved
+    `__overflow__` series, so set `>= 2` to retain normal series alongside
+    `__overflow__`). If you switch a full family from `drop_new` to `overflow`,
+    it keeps its existing series and reserves the next available slot for overflow.
+  * `on_full_callback` (function): optional callback invoked with the error
+    message when a shared-dictionary capacity limit is reached.
   * `remove_expired_keys_interval` (number): cleanup interval in seconds.
     Defaults to 3600, which is also the maximum: larger values are capped to
-    it. Cleanup checks slots whose recorded deadlines have passed and yields
-    between groups of TTL checks. Choose an interval based on dictionary
-    capacity and label churn: longer intervals retain more expired entries
-    until reclamation. A value of 0 or less turns the cleanup off: no worker
-    drops its references to expired slots and nothing is reclaimed.
-    Worker cleanup timers are staggered across workers. The interval is also
-    the minimum time between two reclamations of expired entries for the
-    whole dictionary; each one is run by the first worker to finish its
-    cleanup after the previous one is an interval old, so the time between
-    them can exceed the interval. The reclamation holds the
-    dictionary lock while it scans all entries, so its latency grows with the
-    number of entries in the dictionary. A worker that has not seen a metric
-    with an `exptime` does not reclaim, so without expiring metrics the
-    dictionary is never scanned. The minimum time between reclamations is
-    kept in the shared dictionary, so it applies to every instance using the
-    dictionary: instances that share one should use the same cleanup
-    settings, as with different intervals the longest one can keep the
-    others from reclaiming at their own. It also survives a reload: after
-    the interval is shortened, the next reclamation waits for what is left
-    of the previous interval. A delayed reclamation keeps expired entries in
-    the dictionary longer, which can lead to evictions when it is full.
-  * `auto_flush_expired` (boolean): whether the cleanup reclaims expired
-    entries with `flush_expired()` on the shared dictionary. Defaults to
-    `true`. When `false`, expired entries stay in the dictionary until the
-    caller calls `ngx.shared[dict_name]:flush_expired()`, and workers drop
-    their references to expired slots only once the caller has reclaimed
-    them; with metrics that have an `exptime`, the dictionary otherwise fills
-    up.
+    it. Cleanup scans dense scan positions (`P<pos>`), yields between batches
+    of checks, and reclaims series metadata (`D`, `S`, `P`) and value slots
+    (`V<sid><slot>`) whose per-series lease (`L<sid>`) has expired, pushing
+    freed scan positions onto the shared free-stack (`F<top>`). A value of 0
+    or less turns the cleanup timer off. Worker cleanup timers are staggered
+    across workers. Without any metric using `exptime`, cleanup returns
+    immediately without scanning. When `auto_flush_expired` is enabled, a
+    shared marker throttles `flush_expired()` calls to at most once per
+    interval across all workers sharing the dictionary (surviving reloads).
+    When configuring per-metric `exptime`, omit it or pass `0` to disable
+    expiration; when enabling expiration in production, set `exptime >= 3600`
+    seconds (hourly scale, and well above `sync_interval`) so leases cannot
+    expire before buffered worker increments are flushed.
+  * `auto_flush_expired` (boolean): whether the cleanup also invokes
+    `flush_expired()` on the shared dictionary to free expired lease entries
+    from the slab allocator. Defaults to `true`. When `false`, expired series
+    metadata and value slots are still reclaimed by `remove_expired_keys()`,
+    while expired `shdict` TTL entries remain until the caller calls
+    `ngx.shared[dict_name]:flush_expired()`.
 
 Returns a `prometheus` object that should be used to register metrics.
 
@@ -152,9 +194,31 @@ init_worker_by_lua_block {
 }
 ```
 
+### Pending writes and stats()
+
+In non-yielding request phases, counters and histograms coalesce updates
+when a new series cannot acquire the index lock. A sync reuses published
+permanent series and registers the remainder in batches of up to 32. A lock
+timeout stops that pass and leaves unapplied entries for the next sync.
+Pending writes are local to the worker and disappear if it exits.
+
+A shared ring tracks the last 256 invalidations after queuing begins. A
+matching delete, reset, incompatible declaration or elapsed TTL cancels old
+updates. A missing link or overrun discards unverified updates, including
+potentially unrelated ones. Queue overflow also drops updates. Both failures
+increment the error metric. Delay-sensitive deployments should monitor
+`prometheus:stats()` and ensure their sync interval is short enough.
+
+* `pending` reports worker-local `entries`, estimated `bytes`, failed batch
+  `retries`, `dropped` entries or rejected submissions, `dropped_observations`
+  and `history_lost`. Intentional cancellations do not count as drops.
+* `lookup[name]` reports local cache `hits`, `misses` and generation
+  `rotations`. Hits count keys found before checking any lease.
+* Directory counters such as `active_series` and `free_bytes` are shared.
+
 ### prometheus:counter()
 
-**syntax:** prometheus:counter(*name*, *description*, *label_names*)
+**syntax:** prometheus:counter(*name*, [*description*], [*label_names*], [*exptime*])
 
 Registers a counter. Should be called once for each counter from the
 [init_worker_by_lua_block](
@@ -166,6 +230,11 @@ section.
   along with the metric. Optional (pass `nil` if you still need to define
   label names).
 * `label_names` is an array of label names for the metric. Optional.
+* `exptime` is the optional series TTL in seconds. Omit or set to `0` to
+  disable expiration. **Production guidance:** when enabling expiration in
+  production, set `exptime` to at least **`3600` seconds** (hourly scale, and
+  well above `sync_interval`) to avoid misconfigurations such as `1`s/`5`s where
+  a series lease can expire before the worker counter flushes.
 
 [Naming section](https://prometheus.io/docs/practices/naming/) of Prometheus
 documentation provides good guidelines on choosing metric and label names.
@@ -186,7 +255,7 @@ init_worker_by_lua_block {
 
 ### prometheus:gauge()
 
-**syntax:** prometheus:gauge(*name*, *description*, *label_names*)
+**syntax:** prometheus:gauge(*name*, [*description*], [*label_names*], [*exptime*])
 
 Registers a gauge. Should be called once for each gauge from the
 [init_worker_by_lua_block](
@@ -198,6 +267,9 @@ section.
   along with the metric. Optional (pass `nil` if you still need to define
   label names).
 * `label_names` is an array of label names for the metric. Optional.
+* `exptime` is the optional series TTL in seconds. Omit or set to `0` to
+  disable expiration. **Production guidance:** when enabling expiration in
+  production, set `exptime` to at least **`3600` seconds** (hourly scale).
 
 Returns a `gauge` object that can later be set.
 
@@ -213,8 +285,8 @@ init_worker_by_lua_block {
 
 ### prometheus:histogram()
 
-**syntax:** prometheus:histogram(*name*, *description*, *label_names*,
-  *buckets*)
+**syntax:** prometheus:histogram(*name*, [*description*], [*label_names*],
+  [*buckets*], [*exptime*])
 
 Registers a histogram. Should be called once for each histogram from the
 [init_worker_by_lua_block](
@@ -224,10 +296,24 @@ section.
 * `name` is the name of the metric.
 * `description` is the text description. Optional.
 * `label_names` is an array of label names for the metric. Optional.
-* `buckets` is an array of numbers defining bucket boundaries. Optional,
-  defaults to 20 latency buckets covering a range from 5ms to 10s (in seconds).
+* `buckets` is an array of numbers defining strictly increasing finite bucket
+  boundaries, up to a maximum of **`254` finite bucket boundaries** per
+  histogram (`{}` is also accepted for a `+Inf`-only histogram emitting
+  `_bucket{le="+Inf"}`, `_count`, and `_sum`). Optional, defaults to 19 finite
+  latency boundaries (20 buckets including `+Inf`) covering 5ms to 10s (in
+  seconds).
+* `exptime` is the optional series TTL in seconds. Omit or set to `0` to
+  disable expiration. **Production guidance:** when enabling expiration in
+  production, set `exptime` to at least **`3600` seconds** (hourly scale, and
+  well above `sync_interval`) to avoid misconfigurations such as `1`s/`5`s where
+  a series lease can expire before buffered observations are flushed.
 
-Returns a `histogram` object that can later be used to record samples.
+Returns a `histogram` object that can later be used to record samples. During
+exposition (`collect()` / `metric_data()`), observed histogram series emit all
+configured `le` buckets (including leading `0`-count buckets) in cumulative
+prefix-sum form per the Prometheus text exposition format; for high-latency or
+sparse histograms with many buckets, this may increase scrape payload size and
+downstream TSDB series count compared to 1.x.
 
 Example:
 ```nginx
@@ -277,6 +363,10 @@ value can be a string, number, or boolean. This filters the output for this
 call, including labels supplied by `error_metric_labels`, without changing
 stored samples. An invalid filter is logged and counted as an error, and the
 output is left unfiltered.
+
+Locally registered metric families are emitted in registration order; metric
+families registered only by peer instances sharing the same `lua_shared_dict`
+are emitted afterward in first-seen scan-position order.
 
 ### counter:inc()
 
@@ -353,6 +443,11 @@ just before `prometheus::collect()` to return a real-time value.
 Increments or decrements a previously registered gauge. This is usually called
 when you want to observe the real-time value of a metric that can both be
 increased and decreased.
+
+Both `gauge:inc()` and `gauge:set()` return `true` on success or `nil, err`
+on failure. Gauge writes remain synchronous. For paired updates, record
+success and retain the same labels before scheduling a matching decrement.
+Negative values are valid.
 
 * `value` is a value that should be added to the gauge. It could be a negative
 value when you need to decrease the value of the gauge. Defaults to 1.
@@ -436,6 +531,20 @@ The labels are only added on output: errors are still counted under the bare
 metric name, so counting an error never needs a new key in the shared
 dictionary.
 
+### Storage and exposition notes (v2)
+
+- **Histogram bucket count limit (`<= 254`)**: each histogram supports `0` to
+  `254` finite `le` boundaries (plus the implicit `+Inf` bucket). Passing more
+  than `254` finite boundaries logs an error and returns `nil`.
+- **Complete zero-count leading histogram buckets**: `metric_data()` and
+  `collect()` compute cumulative buckets from sparse per-bucket slots and emit
+  every configured `le` boundary (including `0`-count leading buckets), ensuring
+  strict bucket monotonicity in accordance with the Prometheus text format.
+- **Logical series listing and binary `shdict` layout**: internal shared-dict
+  nodes use a compact binary key layout instead of plaintext metric keys, and
+  `key_index:list()` returns logical series names (such as `http_latency{...}`)
+  rather than individual `_bucket`/`_count`/`_sum` sub-keys.
+
 ## Caveats
 
 ### Usage in stream module
@@ -463,6 +572,19 @@ server {
   }
 }
 ```
+
+## Upgrading from 1.x
+
+In-place hot reload (`nginx -s reload` or binary hot-swap reusing an active
+1.x `lua_shared_dict`) from 1.x to 2.x is **not supported** — upgrade via fresh
+process or container restarts without reusing a populated 1.x shared
+dictionary.
+
+Initialization rejects detected 1.x indexes and earlier unnamespaced
+2.x development dictionaries. It leaves existing keys intact. Use a dedicated
+empty zone and restart all workers. A random directory identifier separates
+series and samples across rebuilds. A worker that loses its directory stops
+flushing its buffered values. Do not call `flush_all()` on a live zone.
 
 ## Known issues
 
@@ -526,7 +648,7 @@ but will still be functional. The recommended older release to use is
 
 ### Run tests
 
-- `luacheck --globals ngx -- prometheus.lua`
+- `luacheck --globals ngx -- prometheus.lua prometheus_keys.lua prometheus_resty_counter.lua`
 - `lua prometheus_test.lua`
 - `cd integration && ./test.sh` (requires Docker and Go)
 
