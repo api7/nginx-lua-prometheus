@@ -281,6 +281,12 @@ end
 
 local function sync(_, self)
   local st = self.state
+  if st.retired then
+    clear_tab(self.slot_increments)
+    clear_tab(self.increments)
+    clear_tab(self.leases)
+    return false
+  end
   local dict = self.dict
   -- Keep shared control counters warm in the shdict LRU queue.
   local cp = st.ctl_prefix

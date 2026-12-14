@@ -67,6 +67,7 @@ local MAX_REMOVE_EXPIRED_KEYS_INTERVAL = 3600
 local MAX_EXPTIME = 4294967296
 local DEFAULT_LOOKUP_MAX_SIZE = 4096
 local DEL_VER_CHECK_INTERVAL = 0.1
+local CLOCK_SKEW_EPS = 1e-4
 local DEFAULT_BUCKETS = {0.005, 0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.2, 0.3,
                          0.4, 0.5, 0.75, 1, 1.5, 2, 3, 4, 5, 10}
 local KEY_INDEX_PREFIX = "__ngx_prom__"
@@ -344,7 +345,7 @@ end
 local function check_del_ver(parent, now, force)
   local step = parent._del_ver_step or DEL_VER_CHECK_INTERVAL
   if not force and now < parent._del_ver_check_at
-      and parent._del_ver_check_at - now <= step then
+      and parent._del_ver_check_at - now <= step + CLOCK_SKEW_EPS then
     return false
   end
   parent._del_ver_check_at = now + step
@@ -440,16 +441,17 @@ local function get_live_overflow_entry(parent, metric, now)
   local ov = metric._overflow_entry
   now = now or (ngx.now and ngx.now() or 0)
   if ov then
-    if now < ov.check_at and ov.check_at - now <= metric._alive_check_step then
-      return ov, nil
+    if now < ov.check_at
+        and ov.check_at - now <= metric._alive_check_step + CLOCK_SKEW_EPS then
+      return ov, nil, false
     end
     if metric._dict:get(ov.skey) ~= nil then
       ov.check_at = now + metric._alive_check_step
-      return ov, nil
+      return ov, nil, true
     end
   end
   local err = ensure_overflow_entry(parent, metric)
-  return metric._overflow_entry, err or ERR_MSG_LRU_EVICTION
+  return metric._overflow_entry, err or ERR_MSG_LRU_EVICTION, true
 end
 
 local function retry_metric_registration(metric)
@@ -480,9 +482,9 @@ local function resolve_series(self, label_values)
 
   if parent.on_full == "overflow" and self.label_count > 0
       and self._meta_synced ~= false and ckey == self._overflow_ckey then
-    local ov, ov_err = get_live_overflow_entry(parent, self, now)
+    local ov, ov_err, ov_verified = get_live_overflow_entry(parent, self, now)
     if ov then
-      return ov, nil
+      return ov, nil, nil, nil, ov_verified
     end
     return nil, ov_err, ckey, self._overflow_suffix
   end
@@ -501,13 +503,14 @@ local function resolve_series(self, label_values)
     self.lookup_misses = self.lookup_misses + 1
   end
   local cached_warn_err
+  local verified = false
   if entry then
     if entry.is_overflow then
-      local ov, ov_err = get_live_overflow_entry(parent, self, now)
+      local ov, ov_err, ov_verified = get_live_overflow_entry(parent, self, now)
       entry = ov
       if entry then
         self.lookup[ckey] = entry
-        return entry, nil
+        return entry, nil, nil, nil, ov_verified
       end
       self.lookup[ckey] = nil
       self.lookup_cold[ckey] = nil
@@ -523,13 +526,14 @@ local function resolve_series(self, label_values)
       end
       local guard = math_max(eff_sync * 2, 1)
       if is_gauge or now >= entry.check_at
-          or entry.check_at - now > self._alive_check_step
+          or entry.check_at - now > self._alive_check_step + CLOCK_SKEW_EPS
           or (now + guard >= entry.lease_until) then
         if self._dict:get(entry.skey) == nil then
           self.lookup[ckey] = nil
           self.lookup_cold[ckey] = nil
           entry = nil
         else
+          verified = true
           if is_gauge or (now + guard >= entry.lease_until)
               or self._dict:get(store.kp .. "L" .. entry.sid_bytes) == nil then
             local lok, lerr, revived, nsid, nsb = store:renew_or_revive_lease(
@@ -553,11 +557,11 @@ local function resolve_series(self, label_values)
                 local ov_err
                 if parent.on_full == "overflow" and self.label_count > 0
                     and cap_err then
-                  local ov
-                  ov, ov_err = get_live_overflow_entry(parent, self, now)
+                  local ov, ov_verified
+                  ov, ov_err, ov_verified = get_live_overflow_entry(parent, self, now)
                   if ov then
                     parent:record_overflow(self.name, lerr)
-                    return ov, nil
+                    return ov, nil, nil, nil, ov_verified
                   end
                 end
                 local err_out = can_defer_on_lock_timeout(ov_err) and ov_err
@@ -602,19 +606,21 @@ local function resolve_series(self, label_values)
         end
       end
     else
-      if now >= entry.check_at or entry.check_at - now > self._alive_check_step then
+      if now >= entry.check_at
+          or entry.check_at - now > self._alive_check_step + CLOCK_SKEW_EPS then
         local sval = self._dict:get(entry.skey)
         if sval == nil or string_byte(sval, 8) == 1 then
           self.lookup[ckey] = nil
           self.lookup_cold[ckey] = nil
           entry = nil
         else
+          verified = true
           entry.check_at = now + self._alive_check_step
         end
       end
     end
     if entry then
-      return entry, cached_warn_err
+      return entry, cached_warn_err, nil, nil, verified
     end
   end
 
@@ -637,10 +643,10 @@ local function resolve_series(self, label_values)
 
   if parent.on_full == "overflow" and self.label_count > 0
       and label_suffix == self._overflow_suffix then
-    local ov, ov_err = get_live_overflow_entry(parent, self, now)
+    local ov, ov_err, ov_verified = get_live_overflow_entry(parent, self, now)
     if ov then
       cache_put_hot(self, ckey, ov)
-      return ov, nil
+      return ov, nil, nil, nil, ov_verified
     end
     return nil, ov_err, ckey, label_suffix
   end
@@ -661,11 +667,11 @@ local function resolve_series(self, label_values)
   if not sid then
     if not ov_err and parent.on_full == "overflow" and self.label_count > 0
         and is_capacity_error(store_err) then
-      local ov
-      ov, ov_err = get_live_overflow_entry(parent, self, ngx.now())
+      local ov, ov_verified
+      ov, ov_err, ov_verified = get_live_overflow_entry(parent, self, ngx.now())
       if ov then
         parent:record_overflow(self.name, store_err)
-        return ov, nil
+        return ov, nil, nil, nil, ov_verified
       end
     end
     local err_out = can_defer_on_lock_timeout(ov_err) and ov_err or store_err
@@ -694,9 +700,9 @@ local function resolve_series(self, label_values)
   cache_put_hot(self, ckey, entry)
 
   if store_err then
-    return entry, store_err
+    return entry, store_err, nil, nil, true
   end
-  return entry, nil
+  return entry, nil, nil, nil, true
 end
 
 local function remove_pending(parent, item)
@@ -933,38 +939,50 @@ end
 
 -- Conditional writes (replace/incr without init) cannot recreate V after a
 -- concurrent delete, so warm non-expiring gauge hits need only 1 shdict call.
--- Missing V slots (first overflow write or evicted V) verify S before
--- safe_add/safe_set and clean up if a delete races with slot recreation.
+-- An unverified cache hit seeing a missing S invalidates and retries once so
+-- post-delete or post-eviction gauge writes recreate cleanly; missing V slots
+-- with a live S recreate V and clean up if a delete races mid-call.
 local function write_gauge(self, num, label_values, increment)
-  local entry, err = resolve_series(self, label_values)
-  if err then
-    self._log_error(err)
-    if not entry then
-      return nil, err
-    end
-  end
   local dict = self._dict
   local write = increment and dict.incr or dict.replace
   local _, werr, forced
-  if write then
-    _, werr, forced = write(dict, entry.vkey0, num)
-    if not werr and not forced then
-      return true
+  for attempt = 1, 2 do
+    local entry, err, _, _, verified = resolve_series(self, label_values)
+    if err then
+      self._log_error(err)
+      if not entry then
+        return nil, err
+      end
     end
-  end
-  if not write or werr == "not found" then
-    if dict:get(entry.skey) == nil then
-      return invalidate_removed_gauge_entry(self, entry)
+    werr, forced = nil, nil
+    if write then
+      _, werr, forced = write(dict, entry.vkey0, num)
+      if not werr and not forced then
+        return true
+      end
     end
-    if increment then
-      _, werr, forced = resty_counter_lib.safe_incr_slot(dict, entry.vkey0, num, dict.safe_add ~= nil)
+    if not write or werr == "not found" then
+      if dict:get(entry.skey) == nil then
+        invalidate_removed_gauge_entry(self, entry)
+        if verified or attempt == 2 then
+          return nil, "Gauge series was removed"
+        end
+      else
+        if increment then
+          _, werr, forced = resty_counter_lib.safe_incr_slot(
+            dict, entry.vkey0, num, dict.safe_add ~= nil)
+        else
+          local set = dict.safe_set or dict.set
+          _, werr, forced = set(dict, entry.vkey0, num)
+        end
+        if dict:get(entry.skey) == nil then
+          dict:delete(entry.vkey0)
+          return invalidate_removed_gauge_entry(self, entry)
+        end
+        break
+      end
     else
-      local set = dict.safe_set or dict.set
-      _, werr, forced = set(dict, entry.vkey0, num)
-    end
-    if dict:get(entry.skey) == nil then
-      dict:delete(entry.vkey0)
-      return invalidate_removed_gauge_entry(self, entry)
+      break
     end
   end
   if forced or werr then
@@ -1102,6 +1120,12 @@ local function sync_before_delete(self)
   end
 end
 
+local function wait_after_delete(self)
+  if self.typ ~= TYPE_GAUGE then
+    ngx.sleep(DEL_VER_CHECK_INTERVAL + 0.005)
+  end
+end
+
 local function del_metric_series(self, label_values)
   local ckey, err = build_worker_cache_key(self, label_values)
   if err then
@@ -1128,6 +1152,7 @@ local function del_metric_series(self, label_values)
     ensure_overflow_entry(self.parent, self)
   end
   invalidate_parent_lookups(self.parent)
+  wait_after_delete(self)
   if rerr then
     self._log_error(rerr)
   end
@@ -1153,6 +1178,7 @@ local function reset_metric(self)
     ensure_overflow_entry(self.parent, self)
   end
   invalidate_parent_lookups(self.parent)
+  wait_after_delete(self)
 end
 
 local function register(self, name, help, label_names, buckets, typ, exptime)

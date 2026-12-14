@@ -596,6 +596,9 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   end
   if not wipe_old then
     local wrote_meta, meta_err, meta_f = publish_meta()
+    if wrote_meta then
+      invalidate_pending(self, "\0" .. metric_name .. "\0" .. buf)
+    end
     release_lock(self, locked)
     if not warm_only then
       log_ctl_write("metric metadata", wrote_meta, meta_err, meta_f)
@@ -883,6 +886,11 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
         error("cannot initialize metrics namespace: " .. tostring(err), 2)
       end
       self.kp = shared_dict:get(self.namespace_key)
+    end
+    if not self.kp and not ambiguous then
+      self.kp = shared_dict:get(self.namespace_key)
+        or shared_dict:get(self.namespace_checkpoint_key)
+        or (recover_namespace_kp(shared_dict, base))
     end
     if not self.kp then
       error("missing metrics namespace; use a fresh shared dictionary", 2)

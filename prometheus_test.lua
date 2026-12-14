@@ -3996,6 +3996,7 @@ function TestPrometheus:testCachedGaugeConditionalWriteRacesDelete()
   for _, method in ipairs({"replace", "incr"}) do
     g:set(1, {"a"})
     local key = g.lookup.a.vkey0
+    g.lookup.a.check_at = 0
     local call = d[method]
     local fired = false
     d[method] = function(dict, k, ...)
@@ -4294,10 +4295,11 @@ function TestPrometheus:testPendingSurvivesDescriptorRepairDelay()
 end
 
 function TestPrometheus:testWarmCacheHitZeroShdictReadsAndSingleGaugeWrite()
-  local orig_now = ngx.now
-  local t = 2000
+  local orig_now, orig_sleep = ngx.now, ngx.sleep
+  local t = 1765680000.2
   ngx.now = function() return t end
   local p = new_peer(self.p, "peer_hot_reads", {
+    sync_interval = 0.05,
     max_series_per_metric = 2,
     on_full = "overflow",
   })
@@ -4337,11 +4339,15 @@ function TestPrometheus:testWarmCacheHitZeroShdictReadsAndSingleGaugeWrite()
     for op in pairs(counts) do counts[op] = 0 end
   end
 
-  t = t + 0.05
-  for _ = 1, 100 do
-    c:inc(1, {"a"})
-    c:inc(1, {"__overflow__"})
-    h:observe(2.5, {"a"})
+  -- Same-millisecond (dt = 0) and sub-window hits at Unix epoch timestamps
+  -- must perform 0 shdict reads (no float64 ULP false-positive skew trigger).
+  for _, dt in ipairs({0, 0.01}) do
+    t = t + dt
+    for _ = 1, 50 do
+      c:inc(1, {"a"})
+      c:inc(1, {"__overflow__"})
+      h:observe(2.5, {"a"})
+    end
   end
   luaunit.assertEquals(counts, {
     get = 0, replace = 0, incr = 0, set = 0, safe_set = 0, add = 0, safe_add = 0,
@@ -4369,6 +4375,20 @@ function TestPrometheus:testWarmCacheHitZeroShdictReadsAndSingleGaugeWrite()
   luaunit.assertEquals(s['hot_g{k="a"}'], 101)
   luaunit.assertEquals(s['hot_g{k="__overflow__"}'], 120)
 
+  -- Immediate (0 ms) post-delete gauge write on an unverified cache hit must
+  -- invalidate and recreate cleanly without returning "Gauge series was removed".
+  rg:del({"a"})
+  luaunit.assertTrue(g:set(99, {"a"}))
+  luaunit.assertEquals(parse_samples(peer)['hot_g{k="a"}'], 99)
+
+  -- counter:del() post-bump sleep advances past peer workers' del_ver window.
+  ngx.sleep = function(sec) t = t + sec end
+  rc:del({"a"})
+  ngx.sleep = orig_sleep
+  c:inc(13, {"a"})
+  p._counter:sync()
+  luaunit.assertEquals(parse_samples(peer)['hot_c{k="a"}'], 13)
+
   -- counter:sync() refreshes del_ver immediately even without advancing ngx.now().
   rc:del({"a"})
   p._counter:sync()
@@ -4386,7 +4406,7 @@ function TestPrometheus:testWarmCacheHitZeroShdictReadsAndSingleGaugeWrite()
   s = parse_samples(peer)
   luaunit.assertEquals(s['hot_g{k="a"}'], 77)
   luaunit.assertEquals(s['hot_c{k="a"}'], 4)
-  ngx.now = orig_now
+  ngx.now, ngx.sleep = orig_now, orig_sleep
 end
 
 function TestPrometheus:testNamespaceEvictionSelfHealsWhileFlushAllRetires()
@@ -4434,14 +4454,57 @@ function TestPrometheus:testNamespaceEvictionSelfHealsWhileFlushAllRetires()
   luaunit.assertEquals(s.gauge1, 12)
   luaunit.assertEquals(s['ns_recovered_c{k="ok"}'], 6)
 
-  -- 4. Full flush_all() wipes all surviving evidence and retires old workers even
-  -- before any replacement Prometheus.init() creates a new namespace.
+  -- 4. Concurrent cold-start race where peer finishes schema_ver=2 right after
+  -- initial namespace_key miss must attach cleanly rather than throwing.
+  local race_d = setmetatable({}, SimpleDict)
+  local get_orig = race_d.get
+  local first_ns_miss = true
+  race_d.get = function(dict, k)
+    if first_ns_miss and k == "race_v2_namespace" then
+      first_ns_miss = false
+      require("prometheus_keys").new(race_d, "race_")
+      return nil
+    end
+    return get_orig(dict, k)
+  end
+  local raced_store = require("prometheus_keys").new(race_d, "race_")
+  race_d.get = nil
+  luaunit.assertEquals(raced_store.kp, race_d:get("race_v2_namespace"))
+
+  -- 5. A -> B -> A descriptor ABA before max_pos > 0 rejects stale deferred delta.
+  local aba_d = setmetatable({}, SimpleDict)
+  ngx.shared.aba_w1 = aba_d
+  ngx.shared.aba_w2 = aba_d
+  local w1 = require("prometheus").init("aba_w1")
+  local w2 = require("prometheus").init("aba_w2")
+  local aba_c1
+  blocked_log(w1, function()
+    aba_c1 = w1:histogram("aba_m", nil, {"k"}, {1})
+    aba_c1:observe(0.5, {"x"})
+  end)
+  w2:histogram("aba_m", nil, {"k"}, {10})
+  local w3 = new_peer(w2, "aba_w3")
+  w3:histogram("aba_m", nil, {"k"}, {1})
+  w1._counter:sync()
+  luaunit.assertNil(parse_samples(w3)['aba_m_count{k="x"}'])
+
+  -- 6. Full flush_all() wipes all surviving evidence, retires old workers, and
+  -- subsequent sync() ticks short-circuit without rescanning get_keys().
   d:flush_all()
   d:flush_expired(0)
   self.counter1:inc(99)
   luaunit.assertFalse(p._counter:sync())
   luaunit.assertTrue(p._counter.state.retired)
   luaunit.assertNil(d:get(store.namespace_key))
+  local get_keys_calls = 0
+  local orig_get_keys = d.get_keys
+  d.get_keys = function(dict, ...)
+    get_keys_calls = get_keys_calls + 1
+    return orig_get_keys(dict, ...)
+  end
+  luaunit.assertFalse(p._counter:sync())
+  d.get_keys = nil
+  luaunit.assertEquals(get_keys_calls, 0)
   ngx.logs = nil
 end
 
