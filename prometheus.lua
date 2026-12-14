@@ -415,6 +415,11 @@ end
 
 local ERR_LOCK_TIMEOUT = "Failed to acquire series index lock: lock timeout"
 
+local function is_store_active(self)
+  local store = self.key_index
+  return not store or store:ensure_namespace()
+end
+
 local function cache_put_hot(self, ckey, entry)
   if self.lookup_max_size == 0 then return end
   if self.lookup_size >= self.lookup_max_size then
@@ -626,14 +631,24 @@ local function resolve_series(self, label_values)
     end
   end
 
+  local pending_meta = self._pending_meta
+  if pending_meta and pending_meta.retired then
+    return nil, pending_meta.retired
+  end
   if parent._deferred_count > 0 and self.typ ~= TYPE_GAUGE and is_non_yield_request_phase() then
     local item = parent._deferred[self.name .. "\0" .. ckey]
     if item then return nil, ERR_LOCK_TIMEOUT, ckey, item.label_suffix end
   end
   local label_suffix = format_label_suffix(self.label_names, label_values)
   if not self.is_error_metric and self._meta_synced == false then
-    if not self._pending_meta.retired and self.typ ~= TYPE_GAUGE
-        and can_defer_on_lock_timeout(ERR_LOCK_TIMEOUT) then
+    if self.typ ~= TYPE_GAUGE and can_defer_on_lock_timeout(ERR_LOCK_TIMEOUT) then
+      local cur_meta = self._dict:get(store.kp .. "M" .. self.name)
+      if pending_meta.previous ~= nil
+          and (cur_meta or false) ~= pending_meta.previous
+          and cur_meta ~= pending_meta.descriptor then
+        pending_meta.retired = "Metric registration was superseded for " .. self.name
+        return nil, pending_meta.retired
+      end
       return nil, ERR_LOCK_TIMEOUT, ckey, label_suffix
     end
     local synced, meta_err = retry_metric_registration(self)
@@ -773,7 +788,7 @@ local function sync_unsynced_meta(self)
     if pending and not pending.retired then
       local synced, meta_err = retry_metric_registration(m)
       if not synced then
-        if meta_err == "no memory" then
+        if meta_err == "no memory" and is_store_active(self) then
           self.dict:incr(self.error_metric_name, 1, 0)
         end
         still_unsynced = still_unsynced or not pending.retired
@@ -1328,7 +1343,7 @@ local function register(self, name, help, label_names, buckets, typ, exptime)
     metric._meta_synced = (synced == true)
     if not synced then
       metric._pending_meta = pending
-      if meta_err == "no memory" then
+      if meta_err == "no memory" and is_store_active(self) then
         self.dict:incr(self.error_metric_name, 1, 0)
       end
       self._has_unsynced_meta = true
@@ -1629,6 +1644,13 @@ local function matches_label_filter(key, filter)
   end
 end
 
+local function format_sample_value(val)
+  return val ~= val and "NaN"
+    or val == math_huge and "+Inf"
+    or val == -math_huge and "-Inf"
+    or tostring(val)
+end
+
 local cum_scratch = {}
 
 local function emit_metric_family(self, m, series_list, output, out_n)
@@ -1694,7 +1716,7 @@ local function emit_metric_family(self, m, series_list, output, out_n)
                           .. tostring(cum) .. "\n"
           out_n = out_n + 1
           output[out_n] = full_mname .. "_sum" .. lsuf .. " "
-                          .. tostring(sum_val or 0) .. "\n"
+                          .. format_sample_value(sum_val or 0) .. "\n"
         end
       end
     end
@@ -1719,11 +1741,7 @@ local function emit_metric_family(self, m, series_list, output, out_n)
           end
 
           out_n = out_n + 1
-          local sample = val ~= val and "NaN"
-            or val == math_huge and "+Inf"
-            or val == -math_huge and "-Inf"
-            or tostring(val)
-          output[out_n] = full_mname .. item.lsuf .. " " .. sample .. "\n"
+          output[out_n] = full_mname .. item.lsuf .. " " .. format_sample_value(val) .. "\n"
         end
       elseif type(gerr) == "string" then
         self:log_error("Error getting '", m.name .. item.lsuf, "': ", gerr)
@@ -1916,22 +1934,6 @@ end
 function Prometheus:collect(options)
   ngx.header.content_type = "text/plain"
   ngx.print(self:metric_data(options))
-end
-
-local function is_store_active(self)
-  local store = self.key_index
-  if not store then
-    return true
-  end
-  if store.retired then
-    return false
-  end
-  local ns = self.dict:get(store.namespace_key)
-  if ns ~= nil and ns ~= store.kp then
-    store.retired = true
-    return false
-  end
-  return true
 end
 
 function Prometheus:record_overflow(metric_name, reason)

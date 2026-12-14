@@ -152,6 +152,9 @@ local function log_ctl_write(op_desc, ok, err, forcible)
 end
 
 local function acquire_lock(self, timeout_sec, non_evicting)
+  if self.retired then
+    return nil, "retired metrics namespace", false
+  end
   local dict = self.dict
   local lock_key = self.lock_key
   local token = next_lock_token()
@@ -537,7 +540,7 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   local function report_meta_capacity(f, err_str, count_err)
     if not warm_only and (f or err_str == "no memory") then
       report_eviction(self, self.full_err_msg)
-      if count_err and self.error_metric_name then
+      if count_err and self.error_metric_name and self:ensure_namespace() then
         dict:incr(self.error_metric_name, 1, 0)
       end
     end
@@ -669,7 +672,8 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   end
   local wrote_meta, meta_err, meta_f = publish_meta()
   if wrote_meta then
-    invalidate_pending(self, "\0" .. metric_name .. "\0" .. buf)
+    invalidate_pending(self,
+      existing == nil and ("\0" .. metric_name .. "\0" .. buf) or metric_name)
   end
   release_lock(self, locked2)
   log_ctl_write("metric metadata", wrote_meta, meta_err, meta_f)
@@ -748,15 +752,70 @@ function SeriesStore:start_timer()
   end
 end
 
+local function check_kp_tag_key(dict, key, kp_len, cand, tag)
+  local len = #key
+  local expected_type
+  if tag == "N" then
+    if len ~= kp_len + 1 then return false end
+    local val = dict:get(key)
+    return val == nil or val == cand, val ~= nil
+  elseif tag == "E" then
+    if len ~= kp_len + 1 and string_sub(key, kp_len + 1) ~= "E2" then
+      return false
+    end
+    expected_type = "string"
+  elseif tag == "J" then
+    if len ~= kp_len + 1 and len ~= kp_len + 2 then return false end
+    expected_type = "string"
+  elseif tag == "P" or tag == "L" or tag == "F" then
+    if len ~= kp_len + 7 then return false end
+    expected_type = "number"
+  elseif tag == "S" or tag == "B" then
+    if len ~= kp_len + 7 then return false end
+    expected_type = "string"
+  elseif tag == "V" then
+    if len ~= kp_len + 8 then return false end
+    expected_type = "number"
+  elseif tag == "D" then
+    if not string_find(key, "\0", kp_len + 3, true) then return false end
+    expected_type = "number"
+  elseif tag == "M" or tag == "G" then
+    if len < kp_len + 2 or string_find(key, "\0", kp_len + 2, true) then
+      return false
+    end
+    expected_type = "string"
+  else
+    return false
+  end
+  local val = dict:get(key)
+  if val == nil then
+    return true, false
+  end
+  if type(val) ~= expected_type then
+    return false
+  end
+  if (tag == "M" or tag == "G") and #val < 5 then
+    return false
+  end
+  return true, true
+end
+
 local function recover_namespace_kp(dict, base)
   local base_len = #base
   local kp_len = base_len + 12
   local found
   for _, key in ipairs(dict:get_keys(0)) do
-    if #key > kp_len and string_sub(key, 1, base_len) == base then
+    if string_sub(key, 1, base_len) == base then
+      if #key <= kp_len then
+        return nil, true
+      end
+      local cand = string_sub(key, 1, kp_len)
       local tag = string_sub(key, kp_len + 1, kp_len + 1)
-      if string_find("NEJMGDSPVLFB", tag, 1, true) then
-        local cand = string_sub(key, 1, kp_len)
+      local valid, present = check_kp_tag_key(dict, key, kp_len, cand, tag)
+      if not valid then
+        return nil, true
+      end
+      if present then
         if not found then
           found = cand
         elseif found ~= cand then
@@ -1027,6 +1086,9 @@ function SeriesStore:get_max_pos(locked)
     local token
     if not locked then
       token = acquire_lock(self)
+      if self.retired then
+        return 0
+      end
     end
     mp = dict:get(self.max_pos_key) or dict:get(self.pos_checkpoint_key)
     if not mp then
@@ -2411,7 +2473,7 @@ function SeriesStore:remove_metric(metric_name, max_sid, lock_timeout_sec,
     if err_msg_lru_eviction then
       return ev_err
     end
-    if self.error_metric_name then
+    if self.error_metric_name and self:ensure_namespace() then
       dict:incr(self.error_metric_name, 1, 0)
     end
   end
@@ -2513,7 +2575,7 @@ local function scan_and_reclaim_expired(self)
   local had_err = false
 
   local function finalize_cleanup_errors()
-    if self.retired then
+    if not self:ensure_namespace() then
       return
     end
     if had_forcible or had_oom_skip then
@@ -2640,13 +2702,13 @@ function SeriesStore:remove_expired_keys()
 
   if not ok then
     ngx.log(ngx.ERR, "failed to remove expired keys: ", tostring(err))
-    if self.error_metric_name and not self.retired then
+    if self.error_metric_name and self:ensure_namespace() then
       dict:incr(self.error_metric_name, 1, 0)
     end
   end
 
-  if self.retired or not self.auto_flush_expired or not dict.flush_expired
-      or (ngx.worker.exiting and ngx.worker.exiting()) then
+  if not self:ensure_namespace() or not self.auto_flush_expired
+      or not dict.flush_expired or (ngx.worker.exiting and ngx.worker.exiting()) then
     return
   end
 

@@ -4471,25 +4471,48 @@ function TestPrometheus:testNamespaceEvictionSelfHealsWhileFlushAllRetires()
   race_d.get = nil
   luaunit.assertEquals(raced_store.kp, race_d:get("race_v2_namespace"))
 
-  -- 5. A -> B -> A descriptor ABA before max_pos > 0 rejects stale deferred delta.
+  -- 5. A -> B -> A descriptor ABA (both max_pos == 0 and max_pos > 0 with an
+  -- intermediate observation) rejects stale deferred deltas, and unnamespaced
+  -- 2.x development dictionaries are rejected intact without mutation.
   local aba_d = setmetatable({}, SimpleDict)
   ngx.shared.aba_w1 = aba_d
   ngx.shared.aba_w2 = aba_d
   local w1 = require("prometheus").init("aba_w1")
   local w2 = require("prometheus").init("aba_w2")
+  w2:counter("aba_seed"):inc(1)
+  w2._counter:sync()
   local aba_c1
   blocked_log(w1, function()
     aba_c1 = w1:histogram("aba_m", nil, {"k"}, {1})
     aba_c1:observe(0.5, {"x"})
   end)
-  w2:histogram("aba_m", nil, {"k"}, {10})
+  w2:histogram("aba_m", nil, {"k"}, {10}):observe(2, {"live"})
+  w2._counter:sync()
+  blocked_log(w1, function()
+    aba_c1:observe(0.5, {"x"})
+    aba_c1:observe(0.5, {"y"})
+  end)
   local w3 = new_peer(w2, "aba_w3")
   w3:histogram("aba_m", nil, {"k"}, {1})
   w1._counter:sync()
-  luaunit.assertNil(parse_samples(w3)['aba_m_count{k="x"}'])
+  local aba_samples = parse_samples(w3)
+  luaunit.assertNil(aba_samples['aba_m_count{k="x"}'])
+  luaunit.assertNil(aba_samples['aba_m_count{k="y"}'])
+
+  local unns_d = setmetatable({}, SimpleDict)
+  unns_d:set("__ngx_prom__schema_ver", 2)
+  unns_d:set("__ngx_prom__v2_next_sid", 1)
+  unns_d:set('\255Dhttp_reqs\0{Status="200"}', 1)
+  unns_d:set("\255P\0\0\0\0\0\1", 1)
+  ngx.shared.unns_metrics = unns_d
+  luaunit.assertErrorMsgContains("missing metrics namespace", function()
+    require("prometheus").init("unns_metrics")
+  end)
+  luaunit.assertNil(unns_d:get("__ngx_prom__v2_namespace"))
+  luaunit.assertNil(unns_d:get("__ngx_prom__v2_namespace_checkpoint"))
 
   -- 5b. Non-destructive help-only reload preserves queued log_by_lua observations,
-  -- and (+Inf) + (-Inf) gauge exposition normalizes NaN across Lua runtimes.
+  -- and (+Inf) + (-Inf) gauge / overflowed histogram _sum normalize Inf & NaN.
   local help_w1 = new_peer(self.p, "help_w1")
   local help_w2 = new_peer(self.p, "help_w2")
   local hc1 = help_w1:counter("help_only_c", "Old help", {"k"})
@@ -4500,13 +4523,20 @@ function TestPrometheus:testNamespaceEvictionSelfHealsWhileFlushAllRetires()
   local inf_g = help_w2:gauge("nan_inf_g", "NaN inf gauge")
   luaunit.assertTrue(inf_g:set(math.huge))
   luaunit.assertTrue(inf_g:inc(-math.huge))
-  luaunit.assertStrContains(table.concat(help_w2:metric_data()), "\nnan_inf_g NaN\n")
+  local inf_h = help_w2:histogram("inf_sum_h", "Inf sum hist", nil, {1})
+  inf_h:observe(1e308)
+  inf_h:observe(1e308)
+  help_w2._counter:sync()
+  local inf_out = table.concat(help_w2:metric_data())
+  luaunit.assertStrContains(inf_out, "\nnan_inf_g NaN\n")
+  luaunit.assertStrContains(inf_out, "\ninf_sum_h_sum +Inf\n")
 
   -- 6. Full flush_all() (without flush_expired) wipes all surviving evidence,
-  -- prevents log-phase pending_revision() from resurrecting or poisoning <kp>J,
+  -- prevents uncached/log-phase writes from leaking error_metric_name or <kp>J,
   -- retires across presync_hooks yields, and short-circuits later sync() ticks.
   blocked_log(p, function() self.counter3:inc(1, {"pre_flush_q"}) end)
   d:flush_all()
+  self.counter3:inc(1, {"uncached_after_flush"})
   local phase_saved = ngx.get_phase
   ngx.get_phase = function() return "log" end
   self.counter3:inc(1, {"pre_flush_q"})
