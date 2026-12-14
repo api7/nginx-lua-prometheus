@@ -110,9 +110,11 @@ section of nginx configuration.
   * `lookup_max_size` (number): maximum size of each generation in the
     two-generation per-metric worker lookup cache (`hot` and `cold`). Defaults
     to 4096 (up to 8192 cached series across both generations per metric per
-    worker). A lookup reads the shared deletion version to invalidate stale
-    entries. A hit in the `cold` generation promotes the entry to `hot` in the
-    worker's local cache. Set this to 0 to disable the lookup cache.
+    worker). Each worker checks the shared deletion version at most once every
+    100 ms (and on each counter sync) to invalidate stale entries while keeping
+    warm cache hits free of shared-dictionary reads. A hit in the `cold`
+    generation promotes the entry to `hot` in the worker's local cache. Set
+    this to 0 to disable the lookup cache.
   * `lookup_max_size_per_metric` (table): override the generation size for
     selected unprefixed metric names. For example, `{http_latency = 15000}`
     can fit three latency types for 5000 routes in one generation. Larger

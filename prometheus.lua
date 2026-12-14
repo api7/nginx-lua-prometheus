@@ -66,6 +66,7 @@ local DEFAULT_SYNC_INTERVAL = 1
 local MAX_REMOVE_EXPIRED_KEYS_INTERVAL = 3600
 local MAX_EXPTIME = 4294967296
 local DEFAULT_LOOKUP_MAX_SIZE = 4096
+local DEL_VER_CHECK_INTERVAL = 0.1
 local DEFAULT_BUCKETS = {0.005, 0.01, 0.02, 0.03, 0.05, 0.075, 0.1, 0.2, 0.3,
                          0.4, 0.5, 0.75, 1, 1.5, 2, 3, 4, 5, 10}
 local KEY_INDEX_PREFIX = "__ngx_prom__"
@@ -322,13 +323,38 @@ local function build_worker_cache_key(self, label_values)
   return table_concat(cache_key_scratch, "", 1, k)
 end
 
-local function invalidate_parent_lookups(parent)
+local function clear_registered_lookups(parent)
   for _, m in pairs(parent.registry) do
     m.lookup = {}
     m.lookup_cold = {}
     m.lookup_size = 0
+    if m._overflow_entry then
+      m._overflow_entry.check_at = 0
+    end
   end
+end
+
+local function invalidate_parent_lookups(parent)
+  clear_registered_lookups(parent)
+  local now = ngx.now and ngx.now() or 0
   parent._seen_del_ver = parent.dict:get(parent.key_index.del_ver_key) or 0
+  parent._del_ver_check_at = now + (parent._del_ver_step or DEL_VER_CHECK_INTERVAL)
+end
+
+local function check_del_ver(parent, now, force)
+  local step = parent._del_ver_step or DEL_VER_CHECK_INTERVAL
+  if not force and now < parent._del_ver_check_at
+      and parent._del_ver_check_at - now <= step then
+    return false
+  end
+  parent._del_ver_check_at = now + step
+  local dver = parent.dict:get(parent.key_index.del_ver_key) or 0
+  if dver ~= parent._seen_del_ver then
+    parent._seen_del_ver = dver
+    clear_registered_lookups(parent)
+    return true
+  end
+  return false
 end
 
 local function ensure_overflow_entry(parent, metric)
@@ -368,7 +394,7 @@ local function ensure_overflow_entry(parent, metric)
       sid_bytes = spec.sid_bytes,
       vkey0 = kp .. "V" .. spec.sid_bytes .. SLOT_BYTES[0],
       skey = kp .. "S" .. spec.sid_bytes,
-      check_at = 0,
+      check_at = (ngx.now and ngx.now() or 0) + metric._alive_check_step,
       lease_until = 0,
       is_overflow = true,
     }
@@ -410,10 +436,17 @@ local function can_defer_on_lock_timeout(err)
   return err == ERR_LOCK_TIMEOUT and is_non_yield_request_phase()
 end
 
-local function get_live_overflow_entry(parent, metric)
+local function get_live_overflow_entry(parent, metric, now)
   local ov = metric._overflow_entry
-  if ov and metric._dict:get(ov.skey) ~= nil then
-    return ov, nil
+  now = now or (ngx.now and ngx.now() or 0)
+  if ov then
+    if now < ov.check_at and ov.check_at - now <= metric._alive_check_step then
+      return ov, nil
+    end
+    if metric._dict:get(ov.skey) ~= nil then
+      ov.check_at = now + metric._alive_check_step
+      return ov, nil
+    end
   end
   local err = ensure_overflow_entry(parent, metric)
   return metric._overflow_entry, err or ERR_MSG_LRU_EVICTION
@@ -442,19 +475,12 @@ local function resolve_series(self, label_values)
   if key_err then return nil, key_err end
   local parent = self.parent
   local store = self._store
-  local dver = self._dict:get(store.del_ver_key) or 0
-  if dver ~= parent._seen_del_ver then
-    parent._seen_del_ver = dver
-    for _, m in pairs(parent.registry) do
-      m.lookup = {}
-      m.lookup_cold = {}
-      m.lookup_size = 0
-    end
-  end
+  local now = ngx.now()
+  check_del_ver(parent, now, false)
 
   if parent.on_full == "overflow" and self.label_count > 0
       and self._meta_synced ~= false and ckey == self._overflow_ckey then
-    local ov, ov_err = get_live_overflow_entry(parent, self)
+    local ov, ov_err = get_live_overflow_entry(parent, self, now)
     if ov then
       return ov, nil
     end
@@ -474,11 +500,10 @@ local function resolve_series(self, label_values)
   else
     self.lookup_misses = self.lookup_misses + 1
   end
-  local now
   local cached_warn_err
   if entry then
     if entry.is_overflow then
-      local ov, ov_err = get_live_overflow_entry(parent, self)
+      local ov, ov_err = get_live_overflow_entry(parent, self, now)
       entry = ov
       if entry then
         self.lookup[ckey] = entry
@@ -489,7 +514,6 @@ local function resolve_series(self, label_values)
       local lsuf = format_label_suffix(self.label_names, label_values)
       return nil, ov_err, ckey, lsuf
     elseif self.exptime and self.exptime > 0 then
-      now = ngx.now()
       local is_gauge = (self.typ == TYPE_GAUGE)
       local eff_sync = parent.sync_interval
       local c = parent._counter
@@ -498,7 +522,9 @@ local function resolve_series(self, label_values)
         eff_sync = c.state.sync_interval
       end
       local guard = math_max(eff_sync * 2, 1)
-      if is_gauge or now >= entry.check_at or (now + guard >= entry.lease_until) then
+      if is_gauge or now >= entry.check_at
+          or entry.check_at - now > self._alive_check_step
+          or (now + guard >= entry.lease_until) then
         if self._dict:get(entry.skey) == nil then
           self.lookup[ckey] = nil
           self.lookup_cold[ckey] = nil
@@ -509,6 +535,7 @@ local function resolve_series(self, label_values)
             local lok, lerr, revived, nsid, nsb = store:renew_or_revive_lease(
               entry.sid, entry.sid_bytes, self.exptime, self.max_slot,
               self.typ ~= TYPE_GAUGE)
+            now = ngx.now()
             if not lok then
               if lerr == "reclaimed" then
                 self.lookup[ckey] = nil
@@ -527,7 +554,7 @@ local function resolve_series(self, label_values)
                 if parent.on_full == "overflow" and self.label_count > 0
                     and cap_err then
                   local ov
-                  ov, ov_err = get_live_overflow_entry(parent, self)
+                  ov, ov_err = get_live_overflow_entry(parent, self, now)
                   if ov then
                     parent:record_overflow(self.name, lerr)
                     return ov, nil
@@ -575,8 +602,7 @@ local function resolve_series(self, label_values)
         end
       end
     else
-      now = ngx.now()
-      if self.typ == TYPE_GAUGE or now >= entry.check_at then
+      if now >= entry.check_at or entry.check_at - now > self._alive_check_step then
         local sval = self._dict:get(entry.skey)
         if sval == nil or string_byte(sval, 8) == 1 then
           self.lookup[ckey] = nil
@@ -611,7 +637,7 @@ local function resolve_series(self, label_values)
 
   if parent.on_full == "overflow" and self.label_count > 0
       and label_suffix == self._overflow_suffix then
-    local ov, ov_err = get_live_overflow_entry(parent, self)
+    local ov, ov_err = get_live_overflow_entry(parent, self, now)
     if ov then
       cache_put_hot(self, ckey, ov)
       return ov, nil
@@ -636,7 +662,7 @@ local function resolve_series(self, label_values)
     if not ov_err and parent.on_full == "overflow" and self.label_count > 0
         and is_capacity_error(store_err) then
       local ov
-      ov, ov_err = get_live_overflow_entry(parent, self)
+      ov, ov_err = get_live_overflow_entry(parent, self, ngx.now())
       if ov then
         parent:record_overflow(self.name, store_err)
         return ov, nil
@@ -653,7 +679,7 @@ local function resolve_series(self, label_values)
   end
 
   local kp = store.kp
-  now = now or ngx.now()
+  now = ngx.now()
   entry = {
     sid = sid,
     sid_bytes = sid_bytes,
@@ -852,6 +878,7 @@ local function flush_deferred_inner(parent)
 end
 
 local function flush_deferred_series(parent)
+  check_del_ver(parent, ngx.now(), true)
   if is_non_yield_request_phase() then
     return
   end
@@ -894,9 +921,20 @@ local function flush_deferred_series(parent)
   end
 end
 
--- A non-expiring gauge checks its own S record on every cache hit. Conditional
--- writes cannot recreate V after a concurrent delete. Only creation needs
--- safe_add/safe_set followed by orphan cleanup.
+local function invalidate_removed_gauge_entry(self, entry)
+  entry.check_at = 0
+  if not check_del_ver(self.parent, ngx.now(), true) then
+    self.lookup = {}
+    self.lookup_cold = {}
+    self.lookup_size = 0
+  end
+  return nil, "Gauge series was removed"
+end
+
+-- Conditional writes (replace/incr without init) cannot recreate V after a
+-- concurrent delete, so warm non-expiring gauge hits need only 1 shdict call.
+-- Missing V slots (first overflow write or evicted V) verify S before
+-- safe_add/safe_set and clean up if a delete races with slot recreation.
 local function write_gauge(self, num, label_values, increment)
   local entry, err = resolve_series(self, label_values)
   if err then
@@ -915,6 +953,9 @@ local function write_gauge(self, num, label_values, increment)
     end
   end
   if not write or werr == "not found" then
+    if dict:get(entry.skey) == nil then
+      return invalidate_removed_gauge_entry(self, entry)
+    end
     if increment then
       _, werr, forced = resty_counter_lib.safe_incr_slot(dict, entry.vkey0, num, dict.safe_add ~= nil)
     else
@@ -923,7 +964,7 @@ local function write_gauge(self, num, label_values, increment)
     end
     if dict:get(entry.skey) == nil then
       dict:delete(entry.vkey0)
-      return nil, "Gauge series was removed"
+      return invalidate_removed_gauge_entry(self, entry)
     end
   end
   if forced or werr then
@@ -1386,6 +1427,8 @@ function Prometheus.init(dict_name, options_or_prefix)
     watermark_free_ratio, on_full_callback,
     self.error_metric_name, ERR_MSG_LRU_EVICTION)
   self._seen_del_ver = self.dict:get(self.key_index.del_ver_key) or 0
+  self._del_ver_step = math_min(DEL_VER_CHECK_INTERVAL, self.sync_interval * 0.5)
+  self._del_ver_check_at = (ngx.now and ngx.now() or 0) + self._del_ver_step
 
   self.initialized = true
 
@@ -1419,6 +1462,8 @@ function Prometheus:init_worker(sync_interval)
   else
     self.sync_interval = self.sync_interval or DEFAULT_SYNC_INTERVAL
   end
+  self._del_ver_step = math_min(DEL_VER_CHECK_INTERVAL, self.sync_interval * 0.5)
+  self._del_ver_check_at = (ngx.now and ngx.now() or 0) + self._del_ver_step
   local counter_instance, err = resty_counter_lib.new(
     self.dict_name, self.sync_interval, self.error_metric_name,
     self.key_index.kp, self.dict.safe_add ~= nil, self.key_index)

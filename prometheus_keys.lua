@@ -165,7 +165,7 @@ local function acquire_lock(self, timeout_sec, non_evicting)
       end
       -- A writer may have slept across a zone reset. Never mutate the new
       -- directory using the old handle, even if the SID allocator restarted.
-      if dict:get(self.namespace_key) ~= self.kp then
+      if not self:ensure_namespace() then
         dict:compare_expire(lock_key, token)
         return nil, "retired metrics namespace", false
       end
@@ -729,6 +729,83 @@ function SeriesStore:start_timer()
   end
 end
 
+local function recover_namespace_kp(dict, base)
+  local base_len = #base
+  local kp_len = base_len + 12
+  local found
+  for _, key in ipairs(dict:get_keys(0)) do
+    if #key > kp_len and string_sub(key, 1, base_len) == base then
+      local tag = string_sub(key, kp_len + 1, kp_len + 1)
+      if string_find("NEJMGDSPVLFB", tag, 1, true) then
+        local cand = string_sub(key, 1, kp_len)
+        if not found then
+          found = cand
+        elseif found ~= cand then
+          return nil, true
+        end
+      end
+    end
+  end
+  return found, false
+end
+
+function SeriesStore:ensure_namespace()
+  local dict = self.dict
+  local kp = self.kp
+  local cur = dict:get(self.namespace_key)
+  if cur == kp then
+    return true
+  end
+  if cur ~= nil then
+    return false
+  end
+  local cp = dict:get(self.namespace_checkpoint_key)
+  if cp ~= nil and cp ~= kp then
+    return false
+  end
+  local anchor_key = kp .. "N"
+  local alive = (cp == kp)
+    or (dict:get(anchor_key) == kp)
+    or (dict:get(kp .. "E") ~= nil)
+    or (dict:get(kp .. "J") ~= nil)
+  if not alive then
+    local p1 = dict:get(kp .. "P" .. encode_u48(1))
+    if p1 and dict:get(kp .. "S" .. encode_u48(p1)) ~= nil then
+      alive = true
+    end
+  end
+  if not alive then
+    local kp_len = #kp
+    for _, key in ipairs(dict:get_keys(128)) do
+      if string_sub(key, 1, kp_len) == kp then
+        alive = true
+        break
+      end
+    end
+    if not alive then
+      for _, key in ipairs(dict:get_keys(0)) do
+        if string_sub(key, 1, kp_len) == kp then
+          alive = true
+          break
+        end
+      end
+    end
+  end
+  if not alive then
+    return false
+  end
+  local add_fn = dict.safe_add or dict.add
+  add_fn(dict, self.namespace_key, kp)
+  if cp == nil then
+    add_fn(dict, self.namespace_checkpoint_key, kp)
+  end
+  if dict:get(anchor_key) == nil then
+    add_fn(dict, anchor_key, kp)
+  end
+  local after = dict:get(self.namespace_key)
+  return after == nil or after == kp
+end
+
 -- A contended startup retries this on its first locked allocation. Seed zero only
 -- when creating a namespace; an established namespace may have live worker buffers.
 function initialize_schema_locked(self)
@@ -740,8 +817,9 @@ function initialize_schema_locked(self)
     or dict:get(self.max_pos_key) or dict:get(self.pos_checkpoint_key) or dict:get(self.del_ver_key)
   if not is_v2 then
     -- Control keys can disappear before the directory or its value slots.
+    local anchor_key = self.kp .. "N"
     for _, key in ipairs(dict:get_keys(0)) do
-      if string_sub(key, 1, #self.kp) == self.kp then
+      if key ~= anchor_key and string_sub(key, 1, #self.kp) == self.kp then
         is_v2 = true
         break
       end
@@ -760,6 +838,9 @@ function initialize_schema_locked(self)
       return nil, perr
     end
   end
+  local add_fn = dict.safe_add or dict.add
+  add_fn(dict, self.namespace_checkpoint_key, self.kp)
+  add_fn(dict, self.kp .. "N", self.kp)
   local ok, err, forced = dict:set(self.schema_key, 2)
   log_ctl_write("v2 schema_ver", ok, err, forced)
   return ok, err
@@ -781,24 +862,39 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
   self.prefix = prefix
   self.schema_key = prefix .. "schema_ver"
   self.namespace_key = prefix .. "v2_namespace"
-  self.kp = shared_dict:get(self.namespace_key)
+  self.namespace_checkpoint_key = prefix .. "v2_namespace_checkpoint"
+  self.kp = shared_dict:get(self.namespace_key) or shared_dict:get(self.namespace_checkpoint_key)
   if not self.kp then
     if shared_dict:get(prefix .. "key_count") or shared_dict:get(prefix .. "generation")
         or shared_dict:get(prefix .. "delete_count") or shared_dict:get(prefix .. "key_1") then
       error("v1 metrics detected; use a fresh shared dictionary for v2", 2)
     end
-    -- Never infer a new namespace from a partially evicted directory.
-    if not shared_dict:get(self.schema_key) and not shared_dict:get(prefix .. "v2_next_sid") then
+    local base = prefix == "__ngx_prom__" and "\255" or prefix .. "\0\255"
+    local recovered_kp, ambiguous = recover_namespace_kp(shared_dict, base)
+    if recovered_kp then
+      self.kp = recovered_kp
+    elseif not ambiguous
+        and not shared_dict:get(self.schema_key)
+        and not shared_dict:get(prefix .. "v2_next_sid") then
+      -- Never infer a new namespace from a partially evicted directory.
       local nonce = assert(require("resty.random").bytes(12))
-      local base = prefix == "__ngx_prom__" and "\255" or prefix .. "\0\255"
       local ok, err = shared_dict:safe_add(self.namespace_key, base .. nonce)
       if not ok and err ~= "exists" then
         error("cannot initialize metrics namespace: " .. tostring(err), 2)
       end
+      self.kp = shared_dict:get(self.namespace_key)
     end
-    self.kp = shared_dict:get(self.namespace_key)
     if not self.kp then
       error("missing metrics namespace; use a fresh shared dictionary", 2)
+    end
+  end
+  do
+    local add_fn = shared_dict.safe_add or shared_dict.add
+    if shared_dict:get(self.namespace_key) == nil then
+      add_fn(shared_dict, self.namespace_key, self.kp)
+    end
+    if shared_dict:get(self.namespace_checkpoint_key) == nil then
+      add_fn(shared_dict, self.namespace_checkpoint_key, self.kp)
     end
   end
   self.lock_key = prefix .. "v2_idx_lock"
@@ -850,6 +946,9 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
   end
   self.schema_pending = shared_dict:get(self.schema_key) ~= 2
   if not self.schema_pending and shared_dict.safe_add then
+    if shared_dict:get(self.kp .. "N") == nil then
+      shared_dict:safe_add(self.kp .. "N", self.kp)
+    end
     if shared_dict:get(self.del_ver_key) == nil then
       local init_dv = math_floor((ngx.now and ngx.now() or 1) * 1000)
       shared_dict:safe_add(self.del_ver_key, init_dv)

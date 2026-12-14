@@ -1560,6 +1560,9 @@ function TestPrometheus:testNearExpiryHistogramPreservesColdBuckets()
 end
 
 function TestPrometheus.testImmediateCrossWorkerDelAndRecreate()
+  local orig_now = ngx.now
+  local t = 1000
+  ngx.now = function() return t end
   local writer = require("prometheus").init("metrics")
   local reader = require("prometheus").init("metrics")
   local wg = writer:gauge("xdel_g", "Cross del gauge", {"k"})
@@ -1579,15 +1582,18 @@ function TestPrometheus.testImmediateCrossWorkerDelAndRecreate()
   luaunit.assertEquals(parse_samples(reader)['xdel_cb{k="x"}'], 7)
   luaunit.assertEquals(parse_samples(reader)['xdel_h_count{k="z"}'], 1)
 
-  -- Sibling del() across workers must not mask invalidation of wc_b
+  -- Sibling del() across workers must not mask invalidation of wc_b once the
+  -- 100 ms del_ver throttle window elapses.
   rc_b:del({"x"})
   wc_a:del({"y"})
   rg:del({"a"})
   rh:reset()
+  t = t + 0.1
   wg:set(42, {"a"})
   wc_b:inc(3, {"x"})
   wh:observe(0.5, {"z"})
   writer._counter:sync()
+  ngx.now = orig_now
 
   local s = parse_samples(reader)
   luaunit.assertEquals(s['xdel_g{k="a"}'], 42)
@@ -4285,6 +4291,158 @@ function TestPrometheus:testPendingSurvivesDescriptorRepairDelay()
   ngx.get_phase = phase
   luaunit.assertEquals(parse_samples(p).metric1, 5)
   luaunit.assertEquals(p:stats().pending.entries, 0)
+end
+
+function TestPrometheus:testWarmCacheHitZeroShdictReadsAndSingleGaugeWrite()
+  local orig_now = ngx.now
+  local t = 2000
+  ngx.now = function() return t end
+  local p = new_peer(self.p, "peer_hot_reads", {
+    max_series_per_metric = 2,
+    on_full = "overflow",
+  })
+  local peer = new_peer(self.p, "peer_hot_remote")
+  local d = self.dict
+  local c = p:counter("hot_c", "Hot counter", {"k"})
+  local h = p:histogram("hot_h", "Hot hist", {"k"}, {1, 10})
+  local g = p:gauge("hot_g", "Hot gauge", {"k"})
+  local rc = peer:counter("hot_c", "Hot counter", {"k"})
+  local rg = peer:gauge("hot_g", "Hot gauge", {"k"})
+
+  -- Warm up ordinary series and overflow entries in the worker lookup cache.
+  c:inc(1, {"a"})
+  c:inc(1, {"__overflow__"})
+  h:observe(0.5, {"a"})
+  g:set(10, {"a"})
+  g:set(20, {"__overflow__"})
+  p._counter:sync()
+
+  local counts = {get = 0, replace = 0, incr = 0, set = 0, safe_set = 0, add = 0, safe_add = 0}
+  local orig = {}
+  local in_dict = false
+  for op in pairs(counts) do
+    orig[op] = d[op]
+    d[op] = function(dict, ...)
+      if in_dict then
+        return orig[op](dict, ...)
+      end
+      counts[op] = counts[op] + 1
+      in_dict = true
+      local r1, r2, r3 = orig[op](dict, ...)
+      in_dict = false
+      return r1, r2, r3
+    end
+  end
+  local function reset_counts()
+    for op in pairs(counts) do counts[op] = 0 end
+  end
+
+  t = t + 0.05
+  for _ = 1, 100 do
+    c:inc(1, {"a"})
+    c:inc(1, {"__overflow__"})
+    h:observe(2.5, {"a"})
+  end
+  luaunit.assertEquals(counts, {
+    get = 0, replace = 0, incr = 0, set = 0, safe_set = 0, add = 0, safe_add = 0,
+  })
+
+  reset_counts()
+  for i = 1, 100 do
+    luaunit.assertTrue(g:set(i, {"a"}))
+    luaunit.assertTrue(g:inc(1, {"a"}))
+    luaunit.assertTrue(g:inc(1, {"__overflow__"}))
+  end
+  luaunit.assertEquals(counts.get, 0)
+  luaunit.assertEquals(counts.replace, 100)
+  luaunit.assertEquals(counts.incr, 200)
+  luaunit.assertEquals(counts.set + counts.safe_set + counts.add + counts.safe_add, 0)
+
+  for op, fn in pairs(orig) do
+    d[op] = fn
+  end
+  p._counter:sync()
+  local s = parse_samples(peer)
+  luaunit.assertEquals(s['hot_c{k="a"}'], 101)
+  luaunit.assertEquals(s['hot_c{k="__overflow__"}'], 101)
+  luaunit.assertEquals(s['hot_h_count{k="a"}'], 101)
+  luaunit.assertEquals(s['hot_g{k="a"}'], 101)
+  luaunit.assertEquals(s['hot_g{k="__overflow__"}'], 120)
+
+  -- counter:sync() refreshes del_ver immediately even without advancing ngx.now().
+  rc:del({"a"})
+  p._counter:sync()
+  c:inc(9, {"a"})
+  p._counter:sync()
+  luaunit.assertEquals(parse_samples(peer)['hot_c{k="a"}'], 9)
+
+  -- Backward wall-clock NTP jump re-checks del_ver immediately instead of stalling.
+  rg:del({"a"})
+  rc:del({"a"})
+  t = t - 5
+  luaunit.assertTrue(g:set(77, {"a"}))
+  c:inc(4, {"a"})
+  p._counter:sync()
+  s = parse_samples(peer)
+  luaunit.assertEquals(s['hot_g{k="a"}'], 77)
+  luaunit.assertEquals(s['hot_c{k="a"}'], 4)
+  ngx.now = orig_now
+end
+
+function TestPrometheus:testNamespaceEvictionSelfHealsWhileFlushAllRetires()
+  local p, d = self.p, self.dict
+  local store = p.key_index
+  local kp = store.kp
+  self.counter1:inc(5)
+  self.gauge1:set(12)
+  p._counter:sync()
+
+  -- 1. Single-key eviction of v2_namespace self-heals on sync and does not retire.
+  d:delete(store.namespace_key)
+  self.counter1:inc(3)
+  luaunit.assertTrue(p._counter:sync())
+  luaunit.assertNil(p._counter.state.retired)
+  luaunit.assertEquals(d:get(store.namespace_key), kp)
+  luaunit.assertEquals(parse_samples(p).metric1, 8)
+
+  -- 2. Eviction under no_memory keeps the worker alive and heals once space returns.
+  d:delete(store.namespace_key)
+  d.no_memory = true
+  self.counter1:inc(2)
+  luaunit.assertTrue(p._counter:sync())
+  luaunit.assertNil(p._counter.state.retired)
+  luaunit.assertNil(d:get(store.namespace_key))
+  d.no_memory = false
+  luaunit.assertTrue(p._counter:sync())
+  luaunit.assertEquals(d:get(store.namespace_key), kp)
+  luaunit.assertEquals(parse_samples(p).metric1, 10)
+
+  -- 3. Evicting v2_namespace, v2_namespace_checkpoint, and <kp>N together still
+  -- recovers the existing namespace for both active workers and newly started peers.
+  d:delete(store.namespace_key)
+  d:delete(store.namespace_checkpoint_key)
+  d:delete(kp .. "N")
+  local reloaded = new_peer(p, "peer_ns_reloaded")
+  luaunit.assertEquals(reloaded.key_index.kp, kp)
+  luaunit.assertEquals(d:get(store.namespace_key), kp)
+  luaunit.assertEquals(d:get(store.namespace_checkpoint_key), kp)
+  local rc = reloaded:counter("ns_recovered_c", "Recovered counter", {"k"})
+  rc:inc(6, {"ok"})
+  reloaded._counter:sync()
+  local s = parse_samples(p)
+  luaunit.assertEquals(s.metric1, 10)
+  luaunit.assertEquals(s.gauge1, 12)
+  luaunit.assertEquals(s['ns_recovered_c{k="ok"}'], 6)
+
+  -- 4. Full flush_all() wipes all surviving evidence and retires old workers even
+  -- before any replacement Prometheus.init() creates a new namespace.
+  d:flush_all()
+  d:flush_expired(0)
+  self.counter1:inc(99)
+  luaunit.assertFalse(p._counter:sync())
+  luaunit.assertTrue(p._counter.state.retired)
+  luaunit.assertNil(d:get(store.namespace_key))
+  ngx.logs = nil
 end
 
 os.exit(luaunit.run())

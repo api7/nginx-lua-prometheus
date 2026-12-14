@@ -284,7 +284,13 @@ local function sync(_, self)
   local dict = self.dict
   -- Keep shared control counters warm in the shdict LRU queue.
   local cp = st.ctl_prefix
-  if st.namespace_key and dict:get(st.namespace_key) ~= st.kp then
+  local ns_ok = true
+  if st.store then
+    ns_ok = st.store:ensure_namespace()
+  elseif st.namespace_key then
+    ns_ok = (dict:get(st.namespace_key) == st.kp)
+  end
+  if not ns_ok then
     clear_tab(self.slot_increments)
     clear_tab(self.increments)
     clear_tab(self.leases)
@@ -294,6 +300,8 @@ local function sync(_, self)
     end
     return false
   end
+  dict:get(cp .. "v2_namespace_checkpoint")
+  dict:get(st.kp .. "N")
   dict:get(cp .. "schema_ver")
   dict:get(cp .. "v2_next_sid")
   dict:get(cp .. "v2_max_pos")
@@ -331,6 +339,7 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp, safe_write, s
       dict = cur_dict,
       kp = eff_kp,
       safe_write = (safe_write ~= false),
+      store = store,
       namespace_key = store and store.namespace_key,
       ctl_prefix = store and store.prefix or (eff_kp == "\255") and "__ngx_prom__"
         or (eff_kp == "\0\255" and "" or string_sub(eff_kp, 1, -2)),
@@ -346,6 +355,10 @@ function _M.new(shdict_name, sync_interval, error_metric_name, kp, safe_write, s
     timer_started[shdict_name] = nil
   elseif safe_write then
     st.safe_write = true
+  end
+  if store and not st.store then
+    st.store = store
+    st.namespace_key = st.namespace_key or store.namespace_key
   end
   if error_metric_name then
     st.error_metrics[error_metric_name] = true
