@@ -1,6 +1,6 @@
 -- Integration assertions executed via `GET /test_index` (`integration/nginx.conf`).
 -- Relies on worker-global instances (`index_writer`, `index_reader`,
--- `index_overflow`, `tiny_64k_prom`, `wm_zero_64k_prom`,
+-- `index_overflow`, `tiny_64k_prom`, `wm_zero_64k_prom`, `ns_lifecycle_prom`,
 -- `xw_revive_prom`, `xw_del_prom`) initialized in `init_worker_by_lua_block`
 -- in `integration/nginx.conf`.
 local KeyIndex = require("prometheus_keys")
@@ -475,6 +475,38 @@ if tiny_64k_prom then
          "expiring histogram locked out new series under watermark slab pinning")
   assert(tiny_64k_prom:stats().active_series <= live_before,
          "fresh histogram was admitted without reclaiming any old series")
+end
+
+if ns_lifecycle_prom then
+  local nd = ngx.shared.ns_lifecycle_metrics
+  local kp1 = ns_lifecycle_prom.key_index.kp
+  local c1 = ns_lifecycle_prom:counter("ns_c", "Namespace counter", {"k"})
+  c1:inc(5, {"live"})
+  assert(ns_lifecycle_prom._counter:sync())
+
+  nd:delete(ns_lifecycle_prom.key_index.namespace_key)
+  nd:delete(ns_lifecycle_prom.key_index.namespace_checkpoint_key)
+  nd:delete(kp1 .. "N")
+  c1:inc(3, {"live"})
+  assert(ns_lifecycle_prom._counter:sync())
+  assert(not ns_lifecycle_prom._counter.state.retired,
+         "evicted v2_namespace falsely retired active worker")
+  assert(nd:get(ns_lifecycle_prom.key_index.namespace_key) == kp1,
+         "v2_namespace did not self-heal")
+  assert(table.concat(ns_lifecycle_prom:metric_data()):find('ns_c{k="live"} 8\n', 1, true))
+
+  assert(nd:add(ns_lifecycle_prom.key_index.lock_key, "busy", 5))
+  local orig_phase = ngx.get_phase
+  ngx.get_phase = function() return "log" end
+  c1:inc(1, {"queued"})
+  nd:delete(ns_lifecycle_prom.key_index.lock_key)
+  nd:flush_all() -- intentionally omit flush_expired()
+  c1:inc(1, {"queued"})
+  ngx.get_phase = orig_phase
+  c1:inc(99, {"live"})
+  assert(not ns_lifecycle_prom._counter:sync(), "flush_all() failed to retire old worker")
+  assert(ns_lifecycle_prom._counter.state.retired == true)
+  assert(nd:get(ns_lifecycle_prom.key_index.namespace_key) == nil)
 end
 
 ngx.say("ok")

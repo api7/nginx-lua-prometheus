@@ -527,7 +527,8 @@ local function resolve_series(self, label_values)
       local guard = math_max(eff_sync * 2, 1)
       if is_gauge or now >= entry.check_at
           or entry.check_at - now > self._alive_check_step + CLOCK_SKEW_EPS
-          or (now + guard >= entry.lease_until) then
+          or (now + guard >= entry.lease_until)
+          or (entry.lease_until - now > self.exptime + CLOCK_SKEW_EPS) then
         if self._dict:get(entry.skey) == nil then
           self.lookup[ckey] = nil
           self.lookup_cold[ckey] = nil
@@ -535,6 +536,7 @@ local function resolve_series(self, label_values)
         else
           verified = true
           if is_gauge or (now + guard >= entry.lease_until)
+              or (entry.lease_until - now > self.exptime + CLOCK_SKEW_EPS)
               or self._dict:get(store.kp .. "L" .. entry.sid_bytes) == nil then
             local lok, lerr, revived, nsid, nsb = store:renew_or_revive_lease(
               entry.sid, entry.sid_bytes, self.exptime, self.max_slot,
@@ -937,54 +939,7 @@ local function invalidate_removed_gauge_entry(self, entry)
   return nil, "Gauge series was removed"
 end
 
--- Conditional writes (replace/incr without init) cannot recreate V after a
--- concurrent delete, so warm non-expiring gauge hits need only 1 shdict call.
--- An unverified cache hit seeing a missing S invalidates and retries once so
--- post-delete or post-eviction gauge writes recreate cleanly; missing V slots
--- with a live S recreate V and clean up if a delete races mid-call.
-local function write_gauge(self, num, label_values, increment)
-  local dict = self._dict
-  local write = increment and dict.incr or dict.replace
-  local _, werr, forced
-  for attempt = 1, 2 do
-    local entry, err, _, _, verified = resolve_series(self, label_values)
-    if err then
-      self._log_error(err)
-      if not entry then
-        return nil, err
-      end
-    end
-    werr, forced = nil, nil
-    if write then
-      _, werr, forced = write(dict, entry.vkey0, num)
-      if not werr and not forced then
-        return true
-      end
-    end
-    if not write or werr == "not found" then
-      if dict:get(entry.skey) == nil then
-        invalidate_removed_gauge_entry(self, entry)
-        if verified or attempt == 2 then
-          return nil, "Gauge series was removed"
-        end
-      else
-        if increment then
-          _, werr, forced = resty_counter_lib.safe_incr_slot(
-            dict, entry.vkey0, num, dict.safe_add ~= nil)
-        else
-          local set = dict.safe_set or dict.set
-          _, werr, forced = set(dict, entry.vkey0, num)
-        end
-        if dict:get(entry.skey) == nil then
-          dict:delete(entry.vkey0)
-          return invalidate_removed_gauge_entry(self, entry)
-        end
-        break
-      end
-    else
-      break
-    end
-  end
+local function finish_gauge_write(self, num, werr, forced)
   if forced or werr then
     if (forced or werr == "no memory") and self._store.on_full_callback then
       pcall(self._store.on_full_callback, ERR_MSG_LRU_EVICTION)
@@ -993,6 +948,53 @@ local function write_gauge(self, num, label_values, increment)
     return nil, werr or ERR_MSG_LRU_EVICTION
   end
   return true
+end
+
+-- Conditional writes (replace/incr without init) cannot recreate V after a
+-- concurrent delete, so warm non-expiring gauge hits need only 1 shdict call.
+-- An unverified cache hit seeing a missing S invalidates and retries once so
+-- post-delete or post-eviction gauge writes recreate cleanly; missing V slots
+-- with a live S recreate V and clean up if a delete races mid-call.
+local function write_gauge(self, num, label_values, increment, retried)
+  local entry, err, _, _, verified = resolve_series(self, label_values)
+  if err then
+    self._log_error(err)
+    if not entry then
+      return nil, err
+    end
+  end
+  local dict = self._dict
+  local write = increment and dict.incr or dict.replace
+  if write then
+    local ok, werr, forced = write(dict, entry.vkey0, num)
+    if ok and not werr and not forced then
+      return true
+    end
+    if werr ~= "not found" then
+      return finish_gauge_write(self, num, werr, forced)
+    end
+  end
+  if dict:get(entry.skey) == nil then
+    invalidate_removed_gauge_entry(self, entry)
+    if verified or retried then
+      return nil, "Gauge series was removed"
+    end
+    return write_gauge(self, num, label_values, increment, true)
+  end
+  local ok, werr, forced
+  if increment then
+    ok, werr, forced = resty_counter_lib.safe_incr_slot(
+      dict, entry.vkey0, num, dict.safe_add ~= nil)
+  else
+    local set = dict.safe_set or dict.set
+    ok, werr, forced = set(dict, entry.vkey0, num)
+  end
+  if dict:get(entry.skey) == nil then
+    dict:delete(entry.vkey0)
+    return invalidate_removed_gauge_entry(self, entry)
+  end
+  return finish_gauge_write(
+    self, num, not ok and not werr and ERR_MSG_LRU_EVICTION or werr, forced)
 end
 
 local function inc_gauge(self, value, label_values)

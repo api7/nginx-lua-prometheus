@@ -243,12 +243,21 @@ end
 -- selects a ring slot, 12 random bytes distinguish wraparound and eviction.
 -- A missing link must never let an old delta attach to a replacement SID.
 function SeriesStore:pending_revision()
+  if self.retired then return nil end
   local key = self.kp .. "J"
   local head = self.dict:get(key)
-  if head then return head end
+  if head then
+    if not self:ensure_namespace() then return nil end
+    return head
+  end
+  if not self:ensure_namespace() then return nil end
   local nonce = require("resty.random").bytes(12)
   if not nonce then return nil end
-  self.dict:safe_add(key, "\0" .. nonce)
+  local ok = self.dict:safe_add(key, "\0" .. nonce)
+  if ok and not self:ensure_namespace(key) then
+    self.dict:delete(key)
+    return nil
+  end
   return self.dict:get(key)
 end
 
@@ -668,6 +677,9 @@ end
 -- Repair only a byte-for-byte match, including help, type and all bucket
 -- boundaries. This does not run the destructive declaration/cleanup path.
 function SeriesStore:repair_descriptor(metric)
+  if self.retired then
+    return
+  end
   local dict, name = self.dict, metric.name
   local key, proof = self.kp .. "M" .. name, self.kp .. "G" .. name
   if not metric._descriptor or dict:get(key) or dict:get(proof) ~= metric._descriptor then
@@ -752,7 +764,10 @@ local function recover_namespace_kp(dict, base)
   return found, false
 end
 
-function SeriesStore:ensure_namespace()
+function SeriesStore:ensure_namespace(ignore_key)
+  if self.retired then
+    return false
+  end
   local dict = self.dict
   local kp = self.kp
   local cur = dict:get(self.namespace_key)
@@ -760,17 +775,20 @@ function SeriesStore:ensure_namespace()
     return true
   end
   if cur ~= nil then
+    self.retired = true
     return false
   end
   local cp = dict:get(self.namespace_checkpoint_key)
   if cp ~= nil and cp ~= kp then
+    self.retired = true
     return false
   end
   local anchor_key = kp .. "N"
+  local j_key = kp .. "J"
   local alive = (cp == kp)
     or (dict:get(anchor_key) == kp)
     or (dict:get(kp .. "E") ~= nil)
-    or (dict:get(kp .. "J") ~= nil)
+    or (ignore_key ~= j_key and dict:get(j_key) ~= nil)
   if not alive then
     local p1 = dict:get(kp .. "P" .. encode_u48(1))
     if p1 and dict:get(kp .. "S" .. encode_u48(p1)) ~= nil then
@@ -780,14 +798,14 @@ function SeriesStore:ensure_namespace()
   if not alive then
     local kp_len = #kp
     for _, key in ipairs(dict:get_keys(128)) do
-      if string_sub(key, 1, kp_len) == kp then
+      if key ~= ignore_key and string_sub(key, 1, kp_len) == kp then
         alive = true
         break
       end
     end
     if not alive then
       for _, key in ipairs(dict:get_keys(0)) do
-        if string_sub(key, 1, kp_len) == kp then
+        if key ~= ignore_key and string_sub(key, 1, kp_len) == kp then
           alive = true
           break
         end
@@ -795,6 +813,7 @@ function SeriesStore:ensure_namespace()
     end
   end
   if not alive then
+    self.retired = true
     return false
   end
   local add_fn = dict.safe_add or dict.add
@@ -806,7 +825,11 @@ function SeriesStore:ensure_namespace()
     add_fn(dict, anchor_key, kp)
   end
   local after = dict:get(self.namespace_key)
-  return after == nil or after == kp
+  if after ~= nil and after ~= kp then
+    self.retired = true
+    return false
+  end
+  return true
 end
 
 -- A contended startup retries this on its first locked allocation. Seed zero only
@@ -2220,10 +2243,11 @@ function SeriesStore:remove_series(metric_name, label_suffix, err_msg_lru_evicti
   for pos = 1, max_pos do
     if can_yield and pos % 200 == 0 then
       ngx.sleep(0)
+      tags = nil
     end
     local offset = (pos - 1) % FINGERPRINT_BLOCK_SIZE + 1
-    if offset == 1 then
-      tags = dict:get(kp .. "B" .. encode_u48(math_floor((pos - 1) / FINGERPRINT_BLOCK_SIZE)))
+    if tags == nil or offset == 1 then
+      tags = dict:get(kp .. "B" .. encode_u48(math_floor((pos - 1) / FINGERPRINT_BLOCK_SIZE))) or false
     end
     local tag = tags and string_byte(tags, offset)
     local psid
@@ -2583,7 +2607,7 @@ local function scan_and_reclaim_expired(self)
 end
 
 function SeriesStore:remove_expired_keys()
-  if self.removing then
+  if self.removing or not self:ensure_namespace() then
     return
   end
 

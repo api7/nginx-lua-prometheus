@@ -4488,14 +4488,22 @@ function TestPrometheus:testNamespaceEvictionSelfHealsWhileFlushAllRetires()
   w1._counter:sync()
   luaunit.assertNil(parse_samples(w3)['aba_m_count{k="x"}'])
 
-  -- 6. Full flush_all() wipes all surviving evidence, retires old workers, and
-  -- subsequent sync() ticks short-circuit without rescanning get_keys().
+  -- 6. Full flush_all() (without flush_expired) wipes all surviving evidence,
+  -- prevents log-phase pending_revision() from resurrecting or poisoning <kp>J,
+  -- retires across presync_hooks yields, and short-circuits later sync() ticks.
+  blocked_log(p, function() self.counter3:inc(1, {"pre_flush_q"}) end)
   d:flush_all()
-  d:flush_expired(0)
+  local phase_saved = ngx.get_phase
+  ngx.get_phase = function() return "log" end
+  self.counter3:inc(1, {"pre_flush_q"})
+  ngx.get_phase = phase_saved
+  luaunit.assertNil(d:get(kp .. "J"))
   self.counter1:inc(99)
   luaunit.assertFalse(p._counter:sync())
   luaunit.assertTrue(p._counter.state.retired)
+  luaunit.assertTrue(store.retired)
   luaunit.assertNil(d:get(store.namespace_key))
+
   local get_keys_calls = 0
   local orig_get_keys = d.get_keys
   d.get_keys = function(dict, ...)
@@ -4505,6 +4513,45 @@ function TestPrometheus:testNamespaceEvictionSelfHealsWhileFlushAllRetires()
   luaunit.assertFalse(p._counter:sync())
   d.get_keys = nil
   luaunit.assertEquals(get_keys_calls, 0)
+
+  -- Draining log_by_lua write on retired worker must not poison a rebuilt dict.
+  local rebuilt = new_peer(p, "peer_ns_rebuilt")
+  luaunit.assertNotEquals(rebuilt.key_index.kp, kp)
+  local rbc = rebuilt:counter("rebuilt_c", nil, {"k"})
+  rbc:inc(4, {"ok"})
+  rebuilt._counter:sync()
+  ngx.get_phase = function() return "log" end
+  self.counter3:inc(1, {"draining"})
+  ngx.get_phase = phase_saved
+  d:delete(rebuilt.key_index.namespace_key)
+  d:delete(rebuilt.key_index.namespace_checkpoint_key)
+  local attached = new_peer(rebuilt, "peer_ns_attached")
+  luaunit.assertEquals(attached.key_index.kp, rebuilt.key_index.kp)
+
+  -- Mid-sync yield across flush_all() + rebuild drops post-hook string increments.
+  local yd = setmetatable({}, SimpleDict)
+  ngx.shared.yield_old = yd
+  ngx.shared.yield_new = yd
+  local y_old = require("prometheus").init("yield_old")
+  local yc = y_old:counter("yield_c", nil, {"k"})
+  blocked_log(y_old, function() yc:inc(5, {"q"}) end)
+  yd:set(y_old.key_index.lock_key, "held", 5)
+  local old_sleep = ngx.sleep
+  ngx.get_phase = function() return "timer" end
+  ngx.sleep = function()
+    ngx.sleep = old_sleep
+    yd:flush_all()
+    ngx.get_phase = function() return "init_worker" end
+    require("prometheus").init("yield_new")
+    ngx.get_phase = function() return "timer" end
+    y_old.registry[y_old.error_metric_name]:inc(77)
+    y_old._counter:incr("stale_str_key", 77)
+  end
+  luaunit.assertFalse(y_old._counter:sync())
+  ngx.get_phase, ngx.sleep = phase_saved, old_sleep
+  luaunit.assertTrue(y_old._counter.state.retired)
+  luaunit.assertNil(yd:get("stale_str_key"))
+  luaunit.assertTrue((yd:get(y_old.error_metric_name) or 0) < 77)
   ngx.logs = nil
 end
 

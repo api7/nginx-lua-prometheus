@@ -279,7 +279,7 @@ local function flush_increments(self)
   return ok
 end
 
-local function sync(_, self)
+local function ensure_active_namespace(self)
   local st = self.state
   if st.retired then
     clear_tab(self.slot_increments)
@@ -287,25 +287,31 @@ local function sync(_, self)
     clear_tab(self.leases)
     return false
   end
-  local dict = self.dict
-  -- Keep shared control counters warm in the shdict LRU queue.
-  local cp = st.ctl_prefix
   local ns_ok = true
   if st.store then
     ns_ok = st.store:ensure_namespace()
   elseif st.namespace_key then
-    ns_ok = (dict:get(st.namespace_key) == st.kp)
+    ns_ok = (self.dict:get(st.namespace_key) == st.kp)
   end
   if not ns_ok then
     clear_tab(self.slot_increments)
     clear_tab(self.increments)
     clear_tab(self.leases)
-    if not st.retired then
-      st.retired = true
-      ngx.log(ngx.ERR, "metrics namespace lost; restart workers with a fresh shared dictionary")
-    end
+    st.retired = true
+    ngx.log(ngx.ERR, "metrics namespace lost; restart workers with a fresh shared dictionary")
     return false
   end
+  return true
+end
+
+local function sync(_, self)
+  if not ensure_active_namespace(self) then
+    return false
+  end
+  local st = self.state
+  local dict = self.dict
+  -- Keep shared control counters warm in the shdict LRU queue.
+  local cp = st.ctl_prefix
   dict:get(cp .. "v2_namespace_checkpoint")
   dict:get(st.kp .. "N")
   dict:get(cp .. "schema_ver")
@@ -323,6 +329,9 @@ local function sync(_, self)
   if st.presync_hooks then
     for owner, fn in pairs(st.presync_hooks) do
       fn(owner)
+    end
+    if not ensure_active_namespace(self) then
+      return false
     end
     if next(self.slot_increments) or next(self.increments) or next(self.leases) then
       return flush_increments(self) and ok
