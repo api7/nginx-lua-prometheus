@@ -894,9 +894,11 @@ local function flush_deferred_series(parent)
     parent.key_index:error_names()
   end
   local phase = ngx.get_phase and ngx.get_phase() or nil
+  local now = ngx.now()
+  local repair_at = parent._repair_at or 0
   if phase == "timer" and not parent._flushing_deferred
-      and ngx.now() >= (parent._repair_at or 0) then
-    parent._repair_at = ngx.now() + 5
+      and (now >= repair_at or repair_at - now > 5 + CLOCK_SKEW_EPS) then
+    parent._repair_at = now + 5
     for _, m in pairs(parent.registry) do
       parent.key_index:repair_descriptor(m)
     end
@@ -1142,7 +1144,9 @@ local function del_metric_series(self, label_values)
   if item then remove_pending(parent, item) end
 
   if self.is_error_metric and self.label_count == 0 then
-    self._dict:delete(self.name)
+    if self._store:ensure_namespace() then
+      self._dict:delete(self.name)
+    end
     invalidate_parent_lookups(self.parent)
     return
   end
@@ -1167,7 +1171,9 @@ local function reset_metric(self)
   end
 
   if self.is_error_metric and self.label_count == 0 then
-    self._dict:delete(self.name)
+    if self._store:ensure_namespace() then
+      self._dict:delete(self.name)
+    end
     invalidate_parent_lookups(self.parent)
     return
   end
@@ -1713,7 +1719,10 @@ local function emit_metric_family(self, m, series_list, output, out_n)
           end
 
           out_n = out_n + 1
-          local sample = val == math_huge and "+Inf" or val == -math_huge and "-Inf" or tostring(val)
+          local sample = val ~= val and "NaN"
+            or val == math_huge and "+Inf"
+            or val == -math_huge and "-Inf"
+            or tostring(val)
           output[out_n] = full_mname .. item.lsuf .. " " .. sample .. "\n"
         end
       elseif type(gerr) == "string" then
@@ -1909,10 +1918,29 @@ function Prometheus:collect(options)
   ngx.print(self:metric_data(options))
 end
 
+local function is_store_active(self)
+  local store = self.key_index
+  if not store then
+    return true
+  end
+  if store.retired then
+    return false
+  end
+  local ns = self.dict:get(store.namespace_key)
+  if ns ~= nil and ns ~= store.kp then
+    store.retired = true
+    return false
+  end
+  return true
+end
+
 function Prometheus:record_overflow(metric_name, reason)
   -- The configured watermark and cardinality cap are expected admission limits.
   if reason ~= "metric_max_series_exceeded" and reason ~= ERR_MSG_LRU_EVICTION then
     ngx.log(ngx.ERR, "Sending metric ", metric_name, " to __overflow__: ", reason)
+  end
+  if not is_store_active(self) then
+    return
   end
   if self._counter then
     self._counter:incr(self.error_metric_name, 1)
@@ -1937,16 +1965,21 @@ end
 
 function Prometheus:log_limited(kind, ...)
   local now = ngx.now()
-  if now >= (self._next_log[kind] or 0) then
+  local next_at = self._next_log[kind] or 0
+  if now >= next_at or next_at - now > 5 + CLOCK_SKEW_EPS then
     self._next_log[kind] = now + 5
     ngx.log(ngx.ERR, ...)
   end
-  self.dict:incr(self.error_metric_name, 1, 0)
+  if is_store_active(self) then
+    self.dict:incr(self.error_metric_name, 1, 0)
+  end
 end
 
 function Prometheus:log_error(...)
   ngx.log(ngx.ERR, ...)
-  self.dict:incr(self.error_metric_name, 1, 0)
+  if is_store_active(self) then
+    self.dict:incr(self.error_metric_name, 1, 0)
+  end
 end
 
 function Prometheus:log_error_kv(key, value, err)

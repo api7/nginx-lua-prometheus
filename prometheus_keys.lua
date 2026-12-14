@@ -278,6 +278,10 @@ end
 function SeriesStore:can_replay(item)
   local key = self.kp .. "J"
   local head = self.dict:get(key)
+  if not head then
+    self:ensure_namespace()
+    return false, "pending deletion history lost"
+  end
   local cursor = head
   local name = item.metric.name
   for i = 0, 256 do
@@ -605,7 +609,7 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   end
   if not wipe_old then
     local wrote_meta, meta_err, meta_f = publish_meta()
-    if wrote_meta then
+    if wrote_meta and existing == nil then
       invalidate_pending(self, "\0" .. metric_name .. "\0" .. buf)
     end
     release_lock(self, locked)
@@ -1014,6 +1018,9 @@ function SeriesStore.new(shared_dict, prefix, remove_expired_keys_interval,
 end
 
 function SeriesStore:get_max_pos(locked)
+  if self.retired then
+    return 0
+  end
   local dict = self.dict
   local mp = dict:get(self.max_pos_key) or dict:get(self.pos_checkpoint_key)
   if not mp then
@@ -1208,7 +1215,9 @@ local function can_try_reclaim_expired(self, dict, now)
   if not (self.has_expiring_entries or dict:get(self.has_exp_key) == true) then
     return false
   end
-  return now >= self.wm_flush_cooldown_until and dict:get(self.wm_flush_key) == nil
+  return (now >= self.wm_flush_cooldown_until
+      or self.wm_flush_cooldown_until - now > 0.2001)
+    and dict:get(self.wm_flush_key) == nil
 end
 
 local function arm_reclaim_cooldown(self, dict, now)
@@ -2504,6 +2513,9 @@ local function scan_and_reclaim_expired(self)
   local had_err = false
 
   local function finalize_cleanup_errors()
+    if self.retired then
+      return
+    end
     if had_forcible or had_oom_skip then
       report_eviction(self, self.full_err_msg)
     end
@@ -2628,12 +2640,12 @@ function SeriesStore:remove_expired_keys()
 
   if not ok then
     ngx.log(ngx.ERR, "failed to remove expired keys: ", tostring(err))
-    if self.error_metric_name then
+    if self.error_metric_name and not self.retired then
       dict:incr(self.error_metric_name, 1, 0)
     end
   end
 
-  if not self.auto_flush_expired or not dict.flush_expired
+  if self.retired or not self.auto_flush_expired or not dict.flush_expired
       or (ngx.worker.exiting and ngx.worker.exiting()) then
     return
   end
