@@ -632,8 +632,14 @@ local function resolve_series(self, label_values)
   end
 
   local pending_meta = self._pending_meta
-  if pending_meta and pending_meta.retired then
-    return nil, pending_meta.retired
+  if pending_meta then
+    if pending_meta.retired then
+      return nil, pending_meta.retired
+    end
+    if self.typ ~= TYPE_GAUGE and is_non_yield_request_phase()
+        and store:is_pending_superseded(self.name, pending_meta) then
+      return nil, pending_meta.retired
+    end
   end
   if parent._deferred_count > 0 and self.typ ~= TYPE_GAUGE and is_non_yield_request_phase() then
     local item = parent._deferred[self.name .. "\0" .. ckey]
@@ -642,13 +648,6 @@ local function resolve_series(self, label_values)
   local label_suffix = format_label_suffix(self.label_names, label_values)
   if not self.is_error_metric and self._meta_synced == false then
     if self.typ ~= TYPE_GAUGE and can_defer_on_lock_timeout(ERR_LOCK_TIMEOUT) then
-      local cur_meta = self._dict:get(store.kp .. "M" .. self.name)
-      if pending_meta.previous ~= nil
-          and (cur_meta or false) ~= pending_meta.previous
-          and cur_meta ~= pending_meta.descriptor then
-        pending_meta.retired = "Metric registration was superseded for " .. self.name
-        return nil, pending_meta.retired
-      end
       return nil, ERR_LOCK_TIMEOUT, ckey, label_suffix
     end
     local synced, meta_err = retry_metric_registration(self)

@@ -483,9 +483,42 @@ end
 
 -- Packs/unpacks shared metric family metadata ("<kp>M<metric_name>") so peer
 -- Prometheus instances sharing a dict can render metrics they did not register.
+function SeriesStore:is_pending_superseded(metric_name, pending, cur_m)
+  if not pending or pending.previous == nil then
+    return false
+  end
+  if pending.retired then
+    return true
+  end
+  if cur_m == nil then
+    cur_m = self.dict:get(self.kp .. "M" .. metric_name)
+  end
+  if cur_m ~= nil then
+    if cur_m ~= pending.previous and cur_m ~= pending.descriptor then
+      pending.retired = "Metric registration was superseded for " .. metric_name
+      return true
+    end
+    return false
+  end
+  local cur_g = self.dict:get(self.kp .. "G" .. metric_name)
+  if pending.previous ~= false then
+    if cur_g ~= pending.previous and cur_g ~= pending.descriptor then
+      pending.retired = "Metric registration was superseded for " .. metric_name
+      return true
+    end
+    return false
+  end
+  if cur_g ~= nil and cur_g ~= pending.previous_proof and cur_g ~= pending.descriptor then
+    pending.retired = "Metric registration was superseded for " .. metric_name
+    return true
+  end
+  return false
+end
+
 function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_only, pending)
   local dict = self.dict
   local mkey = self.kp .. "M" .. metric_name
+  local proof = self.kp .. "G" .. metric_name
   if #mkey > MAX_SHDICT_KEY_LEN
       or #self.prefix + 5 + #metric_name > MAX_SHDICT_KEY_LEN then
     return true
@@ -494,6 +527,7 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   local retry = pending and pending.previous ~= nil
   if pending and not retry then
     pending.previous = existing or false
+    pending.previous_proof = dict:get(proof) or false
   end
   if warm_only and existing ~= nil then
     return true
@@ -531,7 +565,7 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     if current == buf then
       return true
     end
-    if pending and (current or false) ~= pending.previous then
+    if pending then
       pending.retired = "Metric registration was superseded for " .. metric_name
       return false, nil, pending.retired
     end
@@ -548,7 +582,6 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   -- Invalidate the old recovery proof before replacing M. An interrupted
   -- publish may lose recovery capability, but cannot restore an old layout.
   local function publish_meta()
-    local proof = self.kp .. "G" .. metric_name
     dict:delete(proof)
     local ok, err, forced = dict:safe_set(mkey, buf)
     if ok then
@@ -583,12 +616,13 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
     report_meta_capacity(f_lock, nil, f_lock)
     return true
   end
-  if retry and (existing or false) ~= pending.previous then
+  if retry and self:is_pending_superseded(metric_name, pending, existing) then
     release_lock(self, locked)
-    return metadata_changed(existing)
+    return false, nil, pending.retired
   end
+  local restored_from_proof = retry and existing == nil and dict:get(proof) == buf
   -- An evicted descriptor leaves no proof of a scalar's type or histogram's bounds.
-  local wipe_old = existing == nil and self:get_max_pos(true) > 0
+  local wipe_old = not restored_from_proof and existing == nil and self:get_max_pos(true) > 0
   local cutoff_sid
   if existing ~= nil then
     local old = self:get_metric_meta(metric_name)
@@ -612,7 +646,7 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   end
   if not wipe_old then
     local wrote_meta, meta_err, meta_f = publish_meta()
-    if wrote_meta and existing == nil then
+    if wrote_meta and existing == nil and not restored_from_proof then
       invalidate_pending(self, "\0" .. metric_name .. "\0" .. buf)
     end
     release_lock(self, locked)
@@ -672,8 +706,7 @@ function SeriesStore:put_metric_meta(metric_name, typ, help, le_suffixes, warm_o
   end
   local wrote_meta, meta_err, meta_f = publish_meta()
   if wrote_meta then
-    invalidate_pending(self,
-      existing == nil and ("\0" .. metric_name .. "\0" .. buf) or metric_name)
+    invalidate_pending(self, "\0" .. metric_name .. "\0" .. buf)
   end
   release_lock(self, locked2)
   log_ctl_write("metric metadata", wrote_meta, meta_err, meta_f)

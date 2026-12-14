@@ -4472,32 +4472,60 @@ function TestPrometheus:testNamespaceEvictionSelfHealsWhileFlushAllRetires()
   luaunit.assertEquals(raced_store.kp, race_d:get("race_v2_namespace"))
 
   -- 5. A -> B -> A descriptor ABA (both max_pos == 0 and max_pos > 0 with an
-  -- intermediate observation) rejects stale deferred deltas, and unnamespaced
-  -- 2.x development dictionaries are rejected intact without mutation.
-  local aba_d = setmetatable({}, SimpleDict)
-  ngx.shared.aba_w1 = aba_d
-  ngx.shared.aba_w2 = aba_d
-  local w1 = require("prometheus").init("aba_w1")
-  local w2 = require("prometheus").init("aba_w2")
-  w2:counter("aba_seed"):inc(1)
-  w2._counter:sync()
-  local aba_c1
-  blocked_log(w1, function()
-    aba_c1 = w1:histogram("aba_m", nil, {"k"}, {1})
-    aba_c1:observe(0.5, {"x"})
+  -- intermediate observation on already-queued {"x"}, plus <kp>M eviction while
+  -- <kp>G survives) rejects stale deferred deltas, and unnamespaced 2.x
+  -- development dictionaries are rejected intact without mutation.
+  for _, seed in ipairs({false, true}) do
+    local aba_d = setmetatable({}, SimpleDict)
+    ngx.shared.aba_w1 = aba_d
+    ngx.shared.aba_w2 = aba_d
+    local w1 = require("prometheus").init("aba_w1")
+    local w2 = require("prometheus").init("aba_w2")
+    if seed then
+      w2:counter("aba_seed"):inc(1)
+      w2._counter:sync()
+    end
+    local aba_c1
+    blocked_log(w1, function()
+      aba_c1 = w1:histogram("aba_m", nil, {"k"}, {1})
+      aba_c1:observe(0.5, {"x"})
+    end)
+    w2:histogram("aba_m", nil, {"k"}, {10})
+    if seed then
+      w2.registry.aba_m:observe(2, {"live"})
+      w2._counter:sync()
+    end
+    blocked_log(w1, function()
+      aba_c1:observe(0.5, {"x"})
+    end)
+    luaunit.assertNotNil(aba_c1._pending_meta.retired)
+    local w3 = new_peer(w2, "aba_w3")
+    w3:histogram("aba_m", nil, {"k"}, {1})
+    w1._counter:sync()
+    luaunit.assertNil(parse_samples(w3)['aba_m_count{k="x"}'])
+  end
+
+  local ev_d = setmetatable({}, SimpleDict)
+  ngx.shared.ev_w1, ngx.shared.ev_w2 = ev_d, ev_d
+  local ev_w1 = require("prometheus").init("ev_w1")
+  local ev_w2 = require("prometheus").init("ev_w2")
+  local ev_c1
+  blocked_log(ev_w1, function()
+    ev_c1 = ev_w1:histogram("ev_m", nil, {"k"}, {1})
+    ev_c1:observe(0.5, {"x"})
   end)
-  w2:histogram("aba_m", nil, {"k"}, {10}):observe(2, {"live"})
-  w2._counter:sync()
-  blocked_log(w1, function()
-    aba_c1:observe(0.5, {"x"})
-    aba_c1:observe(0.5, {"y"})
-  end)
-  local w3 = new_peer(w2, "aba_w3")
-  w3:histogram("aba_m", nil, {"k"}, {1})
-  w1._counter:sync()
-  local aba_samples = parse_samples(w3)
-  luaunit.assertNil(aba_samples['aba_m_count{k="x"}'])
-  luaunit.assertNil(aba_samples['aba_m_count{k="y"}'])
+  ev_w2:histogram("ev_m", nil, {"k"}, {10}):observe(2, {"live"})
+  ev_w2._counter:sync()
+  ev_d:delete(ev_w2.key_index.kp .. "Mev_m")
+  ev_w1._counter:sync()
+  luaunit.assertNotNil(ev_c1._pending_meta.retired)
+  local phase_ev = ngx.get_phase
+  ngx.get_phase = function() return "timer" end
+  ev_w2._counter:sync()
+  ngx.get_phase = phase_ev
+  local ev_samples = parse_samples(ev_w2)
+  luaunit.assertEquals(ev_samples['ev_m_bucket{k="live",le="10"}'], 1)
+  luaunit.assertNil(ev_samples['ev_m_count{k="x"}'])
 
   local unns_d = setmetatable({}, SimpleDict)
   unns_d:set("__ngx_prom__schema_ver", 2)
