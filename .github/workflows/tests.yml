@@ -42,8 +42,7 @@ jobs:
         working-directory: integration
     steps:
       - uses: actions/checkout@v2
-      - uses: actions/setup-go@v2
-        with:
-          go-version: 1.14
-      - run: go get
-      - run: ./test.sh
+      - run: go version
+      - run: go mod download
+      - name: Run four-worker OpenResty integration tests
+        run: ./test.sh

@@ -4,6 +4,55 @@ This file only calls out major changes. Please see [the list of Git commits](
 https://github.com/api7/nginx-lua-prometheus/commits/main) for the full list
 of changes.
 
+## Unreleased
+
+- Replace flat string-keyed shared-dict storage and worker-mirrored `KeyIndex`
+  with an ID-addressed structured `SeriesStore` and single-bucket discrete
+  histograms.
+- Upgrade & behavior notes:
+  - The series index now requires atomic `ngx.shared.DICT:compare_expire`
+    (OpenResty 1.31.9.1 or an equivalent build). An expired lock owner can no
+    longer release a successor's lock.
+  - Start v2 with a fresh shared dictionary. Initialization rejects detected
+    v1 or unnamespaced development indexes without flushing application data.
+    Each directory has a random identifier from `resty.random`. Timer sync
+    can restore an evicted metric descriptor from a verified recovery copy.
+  - Coalesce pending observations, retry lock timeouts in batches and honor
+    cross-worker deletes and resets. Configure the per-client queue with
+    `deferred_max_entries` and `deferred_max_bytes`. Inspect pending work
+    and per-metric lookup counters with `stats()`.
+  - Reuse short label length prefixes and streamline gauge writes. Gauge
+    set and increment return `true` on success and `nil, err` on failure.
+    Use `lookup_max_size_per_metric` for specific high-cardinality metrics.
+  - Histogram exposition now emits complete `0`-count leading `le` buckets per
+    the Prometheus text format specification, keeping buckets monotonically
+    non-decreasing under prefix sums. For high-latency or sparse histograms,
+    this may increase scrape exposition payload size and downstream TSDB active
+    series count compared to 1.x. Each histogram supports `0` to `254` finite
+    bucket boundaries (`{}` emits `+Inf`, `_count`, and `_sum`; `> 254` finite
+    boundaries are rejected).
+  - When enabling per-metric TTL expiration (`exptime`), omit or set `0` to
+    disable expiration, and use `exptime >= 3600` seconds in production (hourly
+    scale, well above `sync_interval`) so leases do not expire before worker
+    counter synchronization.
+  - Default `lookup_max_size` increased from `1000` to `4096` per generation in
+    a two-generation (`hot`/`cold`) worker cache (up to `8192` series/metric).
+  - `key_index:list()` returns logical series names instead of internal bucket
+    suffixes or raw `shdict` value keys (shared dictionary entries now use a
+    compact binary key layout).
+  - Added `watermark_free_ratio` (default `0.05` / 5% admission threshold, with
+    a default floor of `min(64 KiB, 10% of capacity)` and a ceiling of `8 MiB`,
+    while allowing recycled positions in `F<top>` to be reused via non-evicting
+    `safe_set`; set `0` to disable), `on_full` (`"drop_new"` by default, or
+    `"overflow"`), `max_series_per_metric`, and `on_full_callback` options to
+    avoid evicting active series during normal cardinality spikes (full
+    dictionary exhaustion or `watermark_free_ratio = 0` can still trigger
+    lock/control-key LRU eviction, logged at `ERR` level).
+  - `metric_data()` and `collect()` emit locally registered metric families in
+    registration order (followed by peer-only metric families in first-seen
+    scan-position order, and series in dense scan-position order) without global
+    lexicographical sorting across metric families.
+
 ## 1.3.0
 
 - Accept an optional exact label filter in `metric_data()` and `collect()`.
