@@ -660,8 +660,9 @@ but will still be functional. The recommended older release to use is
 - update version in the `dist.ini`
 - rename `.rockspec` file and update version inside it
 - commit changes
-- create a new Git tag: `git tag 0.XXXXXXXX && git push origin 0.XXXXXXXX`
-- push to luarocks: `luarocks upload nginx-lua-prometheus-0.20181120-1.rockspec`
+- merge the release PR into `main` (`.github/workflows/release.yml` creates the
+  `X.Y.Z` GitHub Release tag and uploads `rockspec/nginx-lua-prometheus-api7-X.Y.Z-1.rockspec`
+  to LuaRocks)
 - upload to OPM: `opm build && opm upload`
 
 ## Credits
