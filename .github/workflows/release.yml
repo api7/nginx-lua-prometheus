@@ -1,11 +1,20 @@
 name: Release
 
 on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to publish, for example 2.0.0'
+        required: true
+        type: string
   push:
     branches:
       - "main"
     paths:
       - 'rockspec/**'
+
+permissions:
+  contents: write
 
 jobs:
   release:
@@ -13,7 +22,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Lua
         uses: leafo/gh-actions-lua@v8
@@ -24,31 +35,86 @@ jobs:
       - name: Extract release name
         id: release_env
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+          PREVIOUS_COMMIT: ${{ github.event.before }}
         run: |
-          title="${{ github.event.head_commit.message }}"
-          re="^feat: release v*(\S+)"
-          if [[ $title =~ $re ]]; then
-              v=${BASH_REMATCH[1]}
-              echo "##[set-output name=version;]${v}"
-              echo "##[set-output name=version_withou_v;]${BASH_REMATCH[1]}"
-          else
-              echo "commit format is not correct"
-              exit 1
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "Releases must use main"
+            exit 1
           fi
 
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch)
+              v_in="${RELEASE_VERSION#v}"
+              if [[ ! "$v_in" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "Expected a semantic version such as 2.0.0, got: $RELEASE_VERSION"
+                exit 1
+              fi
+              shopt -s nullglob
+              rockspecs=(rockspec/nginx-lua-prometheus-api7-"${v_in}"-*.rockspec)
+              shopt -u nullglob
+              ;;
+            push)
+              git cat-file -e "$PREVIOUS_COMMIT^{commit}"
+              mapfile -d '' -t rockspecs < <(git diff --no-renames --diff-filter=AM --name-only -z \
+                "$PREVIOUS_COMMIT" "$GITHUB_SHA" -- 'rockspec/*.rockspec')
+              ;;
+            *)
+              echo "Unsupported release event: $GITHUB_EVENT_NAME"
+              exit 1
+              ;;
+          esac
+
+          if [[ "${#rockspecs[@]}" -ne 1 ]]; then
+            echo "Expected exactly one added or updated rockspec, got ${#rockspecs[@]}"
+            exit 1
+          fi
+
+          pattern='^rockspec/nginx-lua-prometheus-api7-([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+)\.rockspec$'
+          if [[ "${rockspecs[0]}" =~ $pattern ]]; then
+            version="${BASH_REMATCH[1]}"
+            rev="${BASH_REMATCH[2]}"
+          else
+            echo "Unexpected rockspec filename: ${rockspecs[0]}"
+            exit 1
+          fi
+
+          rockspec="${rockspecs[0]}"
+          test -f "$rockspec"
+          luarocks lint "$rockspec"
+          "$(luarocks config variables.LUA)" - "$rockspec" "$version" "$rev" <<'LUA'
+          local env = {}
+          local chunk = assert(loadfile(arg[1], "t", env))
+          if setfenv then setfenv(chunk, env) end
+          chunk()
+          assert(env.package == "nginx-lua-prometheus-api7", "unexpected rockspec package")
+          assert(env.version == arg[2] .. "-" .. arg[3], "rockspec version must match filename")
+          local source = env.source or {}
+          assert(source.platforms == nil, "platform-specific source refs are not supported")
+          assert(source.cvs_tag == nil, "legacy source refs are not supported")
+          assert((source.tag or source.branch) == arg[2],
+                 "rockspec source ref must match the release tag")
+          LUA
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "rockspec=${rockspec}" >> "$GITHUB_OUTPUT"
+
       - name: Create Release
-        uses: actions/create-release@v1
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ steps.release_env.outputs.version }}
-          release_name: ${{ steps.release_env.outputs.version }}
-          draft: false
-          prerelease: false
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.release_env.outputs.version }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists, skipping creation"
+          else
+            gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes ""
+          fi
 
       - name: Upload to luarocks
         env:
           LUAROCKS_TOKEN: ${{ secrets.LUAROCKS_TOKEN }}
+          ROCKSPEC: ${{ steps.release_env.outputs.rockspec }}
         run: |
           luarocks install dkjson
-          luarocks upload rockspec/nginx-lua-prometheus-api7-${{ steps.release_env.outputs.version_withou_v }}-1.rockspec --api-key=${LUAROCKS_TOKEN}
+          luarocks upload "$ROCKSPEC" --api-key="${LUAROCKS_TOKEN}"
