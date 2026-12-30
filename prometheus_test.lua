@@ -870,8 +870,9 @@ local function setAfterDelayedTimerResume(self, release)
     -- The worker resumes after the 50 ms deadline, e.g. after a long GC.
     t = t + 0.1
   end
-  local ok, err = self.gauge1:set(42)
+  local ran, ok, err = pcall(self.gauge1.set, self.gauge1, 42)
   ngx.now, ngx.get_phase, ngx.sleep = saved_now, saved_phase, saved_sleep
+  assert(ran, ok)
   luaunit.assertEquals(sleeps, 1)
   return ok, err
 end
