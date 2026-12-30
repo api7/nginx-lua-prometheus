@@ -4,11 +4,11 @@ This file only calls out major changes. Please see [the list of Git commits](
 https://github.com/api7/nginx-lua-prometheus/commits/main) for the full list
 of changes.
 
-## Unreleased
+## 2.0.0
 
 - Replace flat string-keyed shared-dict storage and worker-mirrored `KeyIndex`
   with an ID-addressed structured `SeriesStore` and single-bucket discrete
-  histograms.
+  histograms (#34).
 - Upgrade & behavior notes:
   - The series index now requires atomic `ngx.shared.DICT:compare_expire`
     (OpenResty 1.31.9.1 or an equivalent build). An expired lock owner can no
