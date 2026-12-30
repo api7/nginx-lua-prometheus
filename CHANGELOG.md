@@ -4,6 +4,15 @@ This file only calls out major changes. Please see [the list of Git commits](
 https://github.com/api7/nginx-lua-prometheus/commits/main) for the full list
 of changes.
 
+## 2.0.1
+
+- Retry the series index lock when a delayed coroutine resumes after the
+  deadline. If the lock is still busy, return a timeout without sleeping again.
+- Wait up to 2 seconds for the series index lock in timers and up to 500 ms in
+  the init phases, up from 50 ms. This keeps the first samples when processes
+  start together on a slow host. Replay of deferred series still waits up to
+  50 ms because it can delay a scrape. Request phases keep their short limits.
+
 ## 2.0.0
 
 - Replace flat string-keyed shared-dict storage and worker-mirrored `KeyIndex`

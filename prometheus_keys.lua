@@ -39,6 +39,9 @@ local MAX_COUNTER_REPAIRS = 1000
 local MAX_SHDICT_KEY_LEN = 65535
 local MAX_EXPTIME = 4294967296
 local NON_YIELD_LOCK_ATTEMPTS = 8
+local REQUEST_LOCK_TIMEOUT = 0.05
+local INIT_LOCK_TIMEOUT = 0.5
+local TIMER_LOCK_TIMEOUT = 2
 local RECLAIM_LOCK_BATCH_SIZE = 32
 local MAX_SHAPE_CATCHUP_BATCHES = 8
 local FINGERPRINT_BLOCK_SIZE = 64
@@ -179,12 +182,18 @@ local function acquire_lock(self, timeout_sec, non_evicting)
 
   local phase = ngx.get_phase and ngx.get_phase() or nil
   local can_yield = phase and can_yield_phases[phase]
+  local is_init = (phase == "init_worker" or phase == "init")
+  -- Processes contend while they start. Init phases cannot sleep, so they
+  -- give up sooner than timers.
+  local wait_s = timeout_sec
+    or (is_init and INIT_LOCK_TIMEOUT)
+    or (phase == "timer" and TIMER_LOCK_TIMEOUT)
+    or REQUEST_LOCK_TIMEOUT
   if not can_yield then
-    local is_init = (phase == "init_worker" or phase == "init")
     if is_init and ngx.update_time and ngx.now then
       ngx.update_time()
       local start_now = ngx.now()
-      local deadline = start_now + (timeout_sec or 0.05)
+      local deadline = start_now + wait_s
       local i = 0
       while true do
         i = i + 1
@@ -218,9 +227,9 @@ local function acquire_lock(self, timeout_sec, non_evicting)
     return nil, "lock timeout", false
   end
 
-  local wait_s = timeout_sec or 0.05
   local deadline = ngx.now and (ngx.now() + wait_s) or nil
-  for _ = 1, math_max(1, math_floor(wait_s * 1000) + 1) do
+  local attempts = math_max(1, math_floor(wait_s * 1000) + 1)
+  for attempt = 1, attempts do
     local tok, err, f = try_lock()
     if tok then
       return tok, nil, f
@@ -228,9 +237,10 @@ local function acquire_lock(self, timeout_sec, non_evicting)
     if err ~= "exists" then
       return nil, err, false
     end
-    if wait_s <= 0 then break end
+    -- A busy worker can resume late even if the lock was released promptly.
+    -- Retry on wakeup, but never sleep again past the deadline.
+    if attempt == attempts or (deadline and ngx.now() >= deadline) then break end
     ngx.sleep(0.001)
-    if deadline and ngx.now() >= deadline then break end
   end
   return nil, "lock timeout", false
 end
@@ -2299,7 +2309,8 @@ end
 -- The callback is internal and must not yield. Report pressure after unlock
 -- because a user callback may scrape recursively.
 function SeriesStore:with_registration_batch(fn, parent, items, first, last)
-  local token, err, forced = acquire_lock(self)
+  -- Scrapes wait for this replay. Items stay queued if the lock is busy.
+  local token, err, forced = acquire_lock(self, REQUEST_LOCK_TIMEOUT)
   if not token then return nil, err end
   local batch = {}
   local ok, next_item = pcall(fn, parent, items, first, last, batch)
