@@ -867,8 +867,8 @@ local function setAfterDelayedTimerResume(self, release)
   ngx.sleep = function()
     sleeps = sleeps + 1
     if release then self.dict:delete(lock) end
-    -- The worker resumes after the 50 ms deadline, e.g. after a long GC.
-    t = t + 0.1
+    -- The worker resumes after the 2 s deadline, e.g. after a long pause.
+    t = t + 3
   end
   local ran, ok, err = pcall(self.gauge1.set, self.gauge1, 42)
   ngx.now, ngx.get_phase, ngx.sleep = saved_now, saved_phase, saved_sleep
@@ -894,6 +894,63 @@ function TestPrometheus:testTimerTimesOutOnBusyIndexLockAfterDeadline()
   luaunit.assertEquals(self.dict:get("nginx_metric_errors_total"), 1)
   self.dict:delete(self.p.key_index.lock_key)
   luaunit.assertNil(parse_samples(self.p).gauge1)
+end
+
+-- Another process releases the index lock after `held_for` seconds.
+local function setWhileIndexLockHeld(self, phase, held_for)
+  local lock = self.p.key_index.lock_key
+  self.dict:set(lock, "other")
+  local saved_now, saved_phase, saved_sleep, saved_update =
+    ngx.now, ngx.get_phase, ngx.sleep, ngx.update_time
+  local t = 100
+  local function advance()
+    t = t + 0.001
+    if t >= 100 + held_for and self.dict:get(lock) == "other" then
+      self.dict:delete(lock)
+    end
+  end
+  ngx.now = function() return t end
+  ngx.get_phase = function() return phase end
+  ngx.sleep = advance
+  ngx.update_time = advance
+  local ran, ok, err = pcall(self.gauge1.set, self.gauge1, 42)
+  ngx.now, ngx.get_phase, ngx.sleep, ngx.update_time =
+    saved_now, saved_phase, saved_sleep, saved_update
+  assert(ran, ok)
+  self.dict:delete(lock)
+  return ok, err, t - 100
+end
+
+function TestPrometheus:testTimerWaitsForIndexLockHeldAtStartup()
+  local ok, err = setWhileIndexLockHeld(self, "timer", 0.5)
+  luaunit.assertTrue(ok)
+  luaunit.assertNil(err)
+  luaunit.assertEquals(self.dict:get("nginx_metric_errors_total"), 0)
+  luaunit.assertEquals(parse_samples(self.p).gauge1, 42)
+end
+
+function TestPrometheus:testInitWorkerWaitsForIndexLockHeldAtStartup()
+  local ok, err = setWhileIndexLockHeld(self, "init_worker", 0.5)
+  luaunit.assertTrue(ok)
+  luaunit.assertNil(err)
+  luaunit.assertEquals(self.dict:get("nginx_metric_errors_total"), 0)
+  luaunit.assertEquals(parse_samples(self.p).gauge1, 42)
+end
+
+function TestPrometheus:testBackgroundIndexLockWaitIsBounded()
+  for _, phase in ipairs({"timer", "init_worker"}) do
+    local ok, err, waited = setWhileIndexLockHeld(self, phase, 10)
+    luaunit.assertNil(ok)
+    luaunit.assertEquals(err, "Failed to acquire series index lock: lock timeout")
+    luaunit.assertAlmostEquals(waited, 2, 0.01)
+  end
+end
+
+function TestPrometheus:testRequestIndexLockWaitStaysShort()
+  local ok, err, waited = setWhileIndexLockHeld(self, "content", 0.5)
+  luaunit.assertNil(ok)
+  luaunit.assertEquals(err, "Failed to acquire series index lock: lock timeout")
+  luaunit.assertAlmostEquals(waited, 0.05, 0.01)
 end
 
 function TestPrometheus:testDeferredWaitRespectsBothLeaseDeadlines()

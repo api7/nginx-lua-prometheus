@@ -8,6 +8,9 @@ of changes.
 
 - Retry the series index lock when a delayed coroutine resumes after the
   deadline. If the lock is still busy, return a timeout without sleeping again.
+- Wait up to 2 seconds for the series index lock in timers and while a process
+  initializes, up from 50 ms. This keeps the first samples when processes start
+  together on a slow host. Request phases keep their short limits.
 
 ## 2.0.0
 

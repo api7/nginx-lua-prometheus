@@ -39,6 +39,8 @@ local MAX_COUNTER_REPAIRS = 1000
 local MAX_SHDICT_KEY_LEN = 65535
 local MAX_EXPTIME = 4294967296
 local NON_YIELD_LOCK_ATTEMPTS = 8
+local REQUEST_LOCK_TIMEOUT = 0.05
+local BACKGROUND_LOCK_TIMEOUT = 2
 local RECLAIM_LOCK_BATCH_SIZE = 32
 local MAX_SHAPE_CATCHUP_BATCHES = 8
 local FINGERPRINT_BLOCK_SIZE = 64
@@ -179,12 +181,16 @@ local function acquire_lock(self, timeout_sec, non_evicting)
 
   local phase = ngx.get_phase and ngx.get_phase() or nil
   local can_yield = phase and can_yield_phases[phase]
+  local is_init = (phase == "init_worker" or phase == "init")
+  -- Processes contend while they start, and no request waits on them here.
+  local wait_s = timeout_sec
+    or ((is_init or phase == "timer") and BACKGROUND_LOCK_TIMEOUT)
+    or REQUEST_LOCK_TIMEOUT
   if not can_yield then
-    local is_init = (phase == "init_worker" or phase == "init")
     if is_init and ngx.update_time and ngx.now then
       ngx.update_time()
       local start_now = ngx.now()
-      local deadline = start_now + (timeout_sec or 0.05)
+      local deadline = start_now + wait_s
       local i = 0
       while true do
         i = i + 1
@@ -218,7 +224,6 @@ local function acquire_lock(self, timeout_sec, non_evicting)
     return nil, "lock timeout", false
   end
 
-  local wait_s = timeout_sec or 0.05
   local deadline = ngx.now and (ngx.now() + wait_s) or nil
   local attempts = math_max(1, math_floor(wait_s * 1000) + 1)
   for attempt = 1, attempts do
