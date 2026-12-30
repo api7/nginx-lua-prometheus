@@ -857,6 +857,44 @@ function TestPrometheus:testPermanentUpgradeDuringLeaseFlush()
   luaunit.assertEquals(parse_samples(self.p)[c.name], 6)
 end
 
+local function setAfterDelayedTimerResume(self, release)
+  local lock = self.p.key_index.lock_key
+  self.dict:set(lock, "other")
+  local saved_now, saved_phase, saved_sleep = ngx.now, ngx.get_phase, ngx.sleep
+  local t, sleeps = 100, 0
+  ngx.now = function() return t end
+  ngx.get_phase = function() return "timer" end
+  ngx.sleep = function()
+    sleeps = sleeps + 1
+    if release then self.dict:delete(lock) end
+    -- The worker resumes after the 50 ms deadline, e.g. after a long GC.
+    t = t + 0.1
+  end
+  local ok, err = self.gauge1:set(42)
+  ngx.now, ngx.get_phase, ngx.sleep = saved_now, saved_phase, saved_sleep
+  luaunit.assertEquals(sleeps, 1)
+  return ok, err
+end
+
+function TestPrometheus:testTimerRetriesReleasedIndexLockAfterDeadline()
+  local ok, err = setAfterDelayedTimerResume(self, true)
+  luaunit.assertTrue(ok)
+  luaunit.assertNil(err)
+  luaunit.assertNil(self.dict:get(self.p.key_index.lock_key))
+  luaunit.assertEquals(self.dict:get("nginx_metric_errors_total"), 0)
+  luaunit.assertEquals(parse_samples(self.p).gauge1, 42)
+end
+
+function TestPrometheus:testTimerTimesOutOnBusyIndexLockAfterDeadline()
+  local ok, err = setAfterDelayedTimerResume(self, false)
+  luaunit.assertNil(ok)
+  luaunit.assertEquals(err, "Failed to acquire series index lock: lock timeout")
+  luaunit.assertEquals(self.dict:get(self.p.key_index.lock_key), "other")
+  luaunit.assertEquals(self.dict:get("nginx_metric_errors_total"), 1)
+  self.dict:delete(self.p.key_index.lock_key)
+  luaunit.assertNil(parse_samples(self.p).gauge1)
+end
+
 function TestPrometheus:testDeferredWaitRespectsBothLeaseDeadlines()
   local d, p = self.dict, self.p
   local t = 100

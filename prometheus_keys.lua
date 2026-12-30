@@ -220,7 +220,8 @@ local function acquire_lock(self, timeout_sec, non_evicting)
 
   local wait_s = timeout_sec or 0.05
   local deadline = ngx.now and (ngx.now() + wait_s) or nil
-  for _ = 1, math_max(1, math_floor(wait_s * 1000) + 1) do
+  local attempts = math_max(1, math_floor(wait_s * 1000) + 1)
+  for attempt = 1, attempts do
     local tok, err, f = try_lock()
     if tok then
       return tok, nil, f
@@ -228,9 +229,10 @@ local function acquire_lock(self, timeout_sec, non_evicting)
     if err ~= "exists" then
       return nil, err, false
     end
-    if wait_s <= 0 then break end
+    -- A busy worker can resume late even if the lock was released promptly.
+    -- Retry on wakeup, but never sleep again past the deadline.
+    if attempt == attempts or (deadline and ngx.now() >= deadline) then break end
     ngx.sleep(0.001)
-    if deadline and ngx.now() >= deadline then break end
   end
   return nil, "lock timeout", false
 end

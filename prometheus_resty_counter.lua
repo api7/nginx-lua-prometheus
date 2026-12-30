@@ -45,7 +45,7 @@ local function encode_u48(n)
 end
 
 local _M = {
-  _VERSION = "2.0.0",
+  _VERSION = "2.0.1",
   encode_u48 = encode_u48,
   SLOT_BYTES = SLOT_BYTES,
 }

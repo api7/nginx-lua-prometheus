@@ -4,6 +4,11 @@ This file only calls out major changes. Please see [the list of Git commits](
 https://github.com/api7/nginx-lua-prometheus/commits/main) for the full list
 of changes.
 
+## 2.0.1
+
+- Retry the series index lock when a delayed coroutine resumes after the
+  deadline. If the lock is still busy, return a timeout without sleeping again.
+
 ## 2.0.0
 
 - Replace flat string-keyed shared-dict storage and worker-mirrored `KeyIndex`
