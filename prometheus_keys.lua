@@ -40,7 +40,8 @@ local MAX_SHDICT_KEY_LEN = 65535
 local MAX_EXPTIME = 4294967296
 local NON_YIELD_LOCK_ATTEMPTS = 8
 local REQUEST_LOCK_TIMEOUT = 0.05
-local BACKGROUND_LOCK_TIMEOUT = 2
+local INIT_LOCK_TIMEOUT = 0.5
+local TIMER_LOCK_TIMEOUT = 2
 local RECLAIM_LOCK_BATCH_SIZE = 32
 local MAX_SHAPE_CATCHUP_BATCHES = 8
 local FINGERPRINT_BLOCK_SIZE = 64
@@ -182,9 +183,11 @@ local function acquire_lock(self, timeout_sec, non_evicting)
   local phase = ngx.get_phase and ngx.get_phase() or nil
   local can_yield = phase and can_yield_phases[phase]
   local is_init = (phase == "init_worker" or phase == "init")
-  -- Processes contend while they start, and no request waits on them here.
+  -- Processes contend while they start. Init phases cannot sleep, so they
+  -- give up sooner than timers.
   local wait_s = timeout_sec
-    or ((is_init or phase == "timer") and BACKGROUND_LOCK_TIMEOUT)
+    or (is_init and INIT_LOCK_TIMEOUT)
+    or (phase == "timer" and TIMER_LOCK_TIMEOUT)
     or REQUEST_LOCK_TIMEOUT
   if not can_yield then
     if is_init and ngx.update_time and ngx.now then
@@ -2306,7 +2309,8 @@ end
 -- The callback is internal and must not yield. Report pressure after unlock
 -- because a user callback may scrape recursively.
 function SeriesStore:with_registration_batch(fn, parent, items, first, last)
-  local token, err, forced = acquire_lock(self)
+  -- Scrapes wait for this replay. Items stay queued if the lock is busy.
+  local token, err, forced = acquire_lock(self, REQUEST_LOCK_TIMEOUT)
   if not token then return nil, err end
   local batch = {}
   local ok, next_item = pcall(fn, parent, items, first, last, batch)

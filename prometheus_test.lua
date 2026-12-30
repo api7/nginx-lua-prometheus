@@ -930,7 +930,7 @@ function TestPrometheus:testTimerWaitsForIndexLockHeldAtStartup()
 end
 
 function TestPrometheus:testInitWorkerWaitsForIndexLockHeldAtStartup()
-  local ok, err = setWhileIndexLockHeld(self, "init_worker", 0.5)
+  local ok, err = setWhileIndexLockHeld(self, "init_worker", 0.3)
   luaunit.assertTrue(ok)
   luaunit.assertNil(err)
   luaunit.assertEquals(self.dict:get("nginx_metric_errors_total"), 0)
@@ -938,11 +938,11 @@ function TestPrometheus:testInitWorkerWaitsForIndexLockHeldAtStartup()
 end
 
 function TestPrometheus:testBackgroundIndexLockWaitIsBounded()
-  for _, phase in ipairs({"timer", "init_worker"}) do
+  for phase, limit in pairs({timer = 2, init_worker = 0.5}) do
     local ok, err, waited = setWhileIndexLockHeld(self, phase, 10)
     luaunit.assertNil(ok)
     luaunit.assertEquals(err, "Failed to acquire series index lock: lock timeout")
-    luaunit.assertAlmostEquals(waited, 2, 0.01)
+    luaunit.assertAlmostEquals(waited, limit, 0.01)
   end
 end
 
@@ -951,6 +951,32 @@ function TestPrometheus:testRequestIndexLockWaitStaysShort()
   luaunit.assertNil(ok)
   luaunit.assertEquals(err, "Failed to acquire series index lock: lock timeout")
   luaunit.assertAlmostEquals(waited, 0.05, 0.01)
+end
+
+function TestPrometheus:testDeferredReplayKeepsShortIndexLockWait()
+  local lock = self.p.key_index.lock_key
+  local saved_now, saved_phase, saved_sleep = ngx.now, ngx.get_phase, ngx.sleep
+  local t = 100
+  ngx.now = function() return t end
+  ngx.sleep = function() t = t + 0.001 end
+  self.dict:set(lock, "other")
+  ngx.get_phase = function() return "log" end
+  self.counter1:inc(5)
+  luaunit.assertEquals(self.p._deferred_count, 1)
+
+  -- A scrape waits for this replay, so it must give up quickly.
+  ngx.get_phase = function() return "timer" end
+  local ran, err = pcall(self.p._counter.sync, self.p._counter)
+  local waited, queued = t - 100, self.p._deferred_count
+  self.dict:delete(lock)
+  local ran2, err2 = pcall(self.p._counter.sync, self.p._counter)
+  ngx.now, ngx.get_phase, ngx.sleep = saved_now, saved_phase, saved_sleep
+  assert(ran, err)
+  assert(ran2, err2)
+  luaunit.assertAlmostEquals(waited, 0.05, 0.01)
+  luaunit.assertEquals(queued, 1)
+  luaunit.assertEquals(self.p._deferred_count, 0)
+  luaunit.assertEquals(parse_samples(self.p).metric1, 5)
 end
 
 function TestPrometheus:testDeferredWaitRespectsBothLeaseDeadlines()
